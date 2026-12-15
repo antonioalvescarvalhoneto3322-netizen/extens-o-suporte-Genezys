@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Saudação automática</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<main>
+  <header class="top">
+    <img src="icons/icon48.png" alt="" width="30" height="30">
+    <div class="title">
+      <h1>Saudação automática</h1>
+      <p class="status" id="status" data-kind="wait"><span class="dot"></span><span id="status-text">Carregando…</span></p>
+    </div>
+    <label class="switch" title="Ligar / pausar a saudação automática">
+      <input type="checkbox" id="enabled" aria-label="Saudação automática ligada">
+      <span class="slider"></span>
+    </label>
+  </header>
+
+  <section class="card">
+    <span class="label">Como funciona</span>
+    <div class="modes" role="radiogroup" aria-label="Modo">
+      <label class="mode">
+        <input type="radio" name="mode" value="write">
+        <span><b>Escrever para eu enviar</b>
+          <small>Quando você abre a conversa de um cliente novo, a saudação já aparece escrita. Você confere e clica em Enviar.</small></span>
+      </label>
+      <label class="mode">
+        <input type="radio" name="mode" value="auto">
+        <span><b>Enviar sozinho</b>
+          <small>Quando um cliente novo cai, a extensão abre a conversa, envia e volta para onde você estava. Ela espera você parar de digitar.</small></span>
+      </label>
+      <label class="mode">
+        <input type="radio" name="mode" value="api">
+        <span><b>Pela API</b>
+          <small>Envia por trás, sem mexer na tela. Precisa de um Client ID do administrador do Genesys.</small></span>
+      </label>
+    </div>
+    <p id="screen-status" class="screen-status small" hidden></p>
+  </section>
+
+  <section class="card">
+    <label for="template" class="label">Mensagem para o cliente</label>
+    <textarea id="template" rows="5" maxlength="1000" spellcheck="true"></textarea>
+    <div class="chips">
+      <span class="muted">Inserir:</span>
+      <button type="button" class="chip" data-var="{saudacao}" title="Vira Bom dia, Boa tarde ou Boa noite conforme o horário">{saudacao}</button>
+      <button type="button" class="chip" data-var="{cliente}" title="Primeiro nome do cliente. Se o nome não aparecer, ele some da frase">{cliente}</button>
+      <button type="button" class="chip" data-var="{agente}" title="Seu nome">{agente}</button>
+    </div>
+    <div id="agent-row" class="field">
+      <label class="label" for="agent-name">Seu nome <span class="muted">(entra no lugar de {agente})</span></label>
+      <input id="agent-name" type="text" maxlength="60" autocomplete="off" placeholder="ex.: Antônio">
+    </div>
+    <div class="preview">
+      <span class="label-small">Prévia</span>
+      <p id="preview"></p>
+      <p id="preview-noname" class="muted small"></p>
+    </div>
+    <p id="warning" class="warning" hidden></p>
+    <div class="row">
+      <label class="delay" id="delay-row">Esperar <input type="number" id="delay" min="0" max="30" step="1"> s antes de enviar</label>
+      <span id="saved" class="saved" aria-live="polite"></span>
+      <button type="button" id="save" class="primary" disabled>Salvar</button>
+    </div>
+  </section>
+
+  <details id="setup" class="card">
+    <summary>Conexão com o Genesys (modo API)</summary>
+    <div class="setup-body">
+      <label class="label" for="region">Região — o endereço que você usa para abrir o Genesys</label>
+      <select id="region">
+        <option value="">Selecione…</option>
+      </select>
+
+      <label class="label" for="client-id">Client ID (fornecido pelo administrador do Genesys)</label>
+      <input id="client-id" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d">
+
+      <label class="label">URL de redirecionamento — o administrador cadastra esta URL no cliente OAuth</label>
+      <div class="copy">
+        <code id="redirect"></code>
+        <button type="button" id="copy" class="ghost">Copiar</button>
+      </div>
+
+      <div class="row">
+        <span id="account" class="muted small"></span>
+        <button type="button" id="disconnect" class="ghost" hidden>Desconectar</button>
+        <button type="button" id="connect" class="primary">Conectar</button>
+      </div>
+      <p id="connect-msg" class="small" hidden></p>
+    </div>
+  </details>
+
+  <section class="card">
+    <h2>Últimas saudações</h2>
+    <ul id="log" class="log"></ul>
+  </section>
+
+  <section class="card">
+    <h2>Diagnóstico da tela</h2>
+    <p class="small muted capture-help">Com um atendimento aberto no Genesys, clique abaixo. Será salvo na pasta Downloads um arquivo com a estrutura da tela (botões, caixa de mensagem, lista de atendimentos). O texto das conversas não entra no arquivo.</p>
+    <div class="row">
+      <span id="capture-msg" class="small muted"></span>
+      <button type="button" id="capture" class="ghost">Capturar tela do Genesys</button>
+    </div>
+  </section>
+</main>
+<script type="module" src="popup.js"></script>
+</body>
+</html>
