@@ -1,6 +1,8 @@
 // Modos "pela tela" no Espaço de trabalho de agente do Genesys Cloud:
 //   write = quando você abre a conversa de um cliente novo, a saudação aparece escrita (você envia)
 //   auto  = quando um cliente novo cai, abre a conversa, envia a saudação e volta para onde você estava
+// E, junto com qualquer modo: respostas por palavra-chave. Quando o cliente escreve algo que tem uma palavra-chave
+// cadastrada, a resposta aparece escrita na caixa de mensagem da conversa aberta para você conferir e enviar.
 //
 // Como a tela do Genesys é montada (veja as capturas do "Diagnóstico da tela"):
 //   - a lista "Interações" fica na página principal (apps.<região>/directory/);
@@ -23,7 +25,8 @@
   const INSTANCE = Math.random().toString(36).slice(2);
   globalThis.__saudacaoTela = INSTANCE; // uma nova injeção (ex.: extensão atualizada) desliga a anterior
 
-  const { DEFAULT_CONFIG, renderTemplate, firstName, usesAgentName } = globalThis.SaudacaoLib;
+  const { DEFAULT_CONFIG, renderTemplate, firstName, usesAgentName, REPLIES_KEY, normalizeRepliesStore, normalizeText, matchReplies } =
+    globalThis.SaudacaoLib;
 
   // ------------------------------------------------------------ como reconhecer a tela
   const SCREEN = {
@@ -49,6 +52,14 @@
     sendLabel: /^(enviar|send)( mensagem| message)?$/i,
     itemRoles: /^(option|listitem|tab|treeitem|row|button|link|gridcell)$/i,
     conversationAttr: /conversation|interaction|conversa|intera/i,
+    // Mensagens da conversa aberta (respostas por palavra-chave). Ficam no mesmo iframe da caixa de mensagem, acima
+    // dela. message: seletor exato de um balão de mensagem, se conhecido (vazio = detecção automática pelos balões).
+    message: '',
+    // Pistas de quem escreveu, nas classes/atributos do balão (e dos elementos logo acima dele). Sem pista, vale o
+    // lado da tela: balão à esquerda = cliente, à direita = você.
+    messageIn: /(^|[\s_:-])(inbound|incoming|received|customer|external|remote|contact|visitor|end-?user|cliente)([\s_:-]|$)/i,
+    messageOut: /(^|[\s_:-])(outbound|outgoing|sent|agent|internal|local|self|own|mine|agente)([\s_:-]|$)/i,
+    messageAttrs: ['class', 'data-automation-id', 'data-testid', 'data-direction', 'data-purpose', 'data-sender', 'data-author', 'data-type'],
   };
 
   const TICK_MS = 1000;
@@ -185,8 +196,10 @@
 
   // Ações feitas pela extensão disparam eventos (ex.: "input" ao escrever). Eles não contam como você mexendo.
   let automating = 0;
+  let lastAutomationAt = 0;
   function automated(fn) {
     automating++;
+    lastAutomationAt = Date.now();
     try {
       return fn();
     } finally {
@@ -598,6 +611,7 @@
     if (composerText(composer.el).trim()) return; // você já começou a escrever: não mexe
     const text = buildMessage(entry);
     if (!text) return;
+    rememberGreeting(text);
     const ok = await insertAndCheck(composer.el, text);
     log(ok ? { ok, action: 'escrita', customer: firstName(entry.name), text } : { ok, customer: firstName(entry.name), error: 'não consegui escrever na caixa de mensagem' });
   }
@@ -625,7 +639,7 @@
       note = 'esperando você parar de digitar ou clicar';
       return;
     }
-    if (composer.el && sel.key !== target.key && composerText(composer.el).trim()) {
+    if (composer.el && sel.key !== target.key && composerText(composer.el).trim() && !isOwnSuggestion(composer.el)) {
       note = 'esperando você enviar ou apagar o que está escrito na conversa aberta';
       return;
     }
@@ -726,6 +740,7 @@
 
     const text = buildMessage(entry);
     if (!text) return goBack();
+    rememberGreeting(text);
     const written = await insertAndCheck(composer.el, text);
     if (interrupted()) {
       if (written) log({ ok: true, action: 'escrita', customer, text, error: 'você mexeu na tela; a mensagem ficou escrita para você enviar' });
@@ -748,6 +763,238 @@
     log({ ok: true, action: 'enviada', customer, text });
     await sleep(300);
     goBack();
+  }
+
+  // ------------------------------------------------------------ respostas por palavra-chave
+  //
+  // A cada volta do laço, na conversa ABERTA:
+  //   1. lê os balões de mensagem acima da caixa de mensagem e separa os do cliente;
+  //   2. olha só as mensagens novas do cliente depois da sua última mensagem (o "turno" dele);
+  //   3. procura palavras-chave (sem diferenciar maiúsculas/acentos, só palavras inteiras);
+  //   4. escreve a resposta na caixa de mensagem (o mesmo mecanismo do modo "Escrever para eu enviar") e
+  //      você confere e envia. Nada é enviado sozinho.
+  // Nunca apaga o que já está escrito na caixa, nunca passa na frente da saudação e nunca sugere a mesma resposta
+  // duas vezes na mesma conversa.
+
+  const KW_IDLE_MS = 1500; // só escreve depois de você ficar esse tempo sem digitar/clicar
+  const KW_GREETING_FIRST_MS = 8000; // cliente novo aberto agora: dá esse tempo para a saudação ser escrita primeiro
+  const KW_PENDING_MS = 3 * 60_000; // resposta que não pôde ser escrita nesse tempo (caixa ocupada) é descartada
+  const KW_MAX_LEAVES = 400; // textos mais próximos da caixa de mensagem que são analisados
+
+  let replies = { enabled: false, items: [] }; // até carregar do armazenamento
+  const kwConvs = new Map(); // conversa -> { seen: Set(textos já vistos), used: Set(ids) | null }
+  const kwPending = new Map(); // conversa -> { replyId, keyword, at }
+  const ownSuggestions = new WeakMap(); // caixa de mensagem -> texto que a extensão escreveu
+  let kwStatus = null; // { inbound, outbound } da conversa aberta (aparece no popup)
+
+  async function loadReplies() {
+    const r = await chrome.storage.local.get(REPLIES_KEY);
+    replies = normalizeRepliesStore(r[REPLIES_KEY]);
+  }
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[REPLIES_KEY]) loadReplies().catch(() => {});
+  });
+
+  /** A caixa tem exatamente a resposta que a extensão escreveu e você ainda não mexeu? */
+  function isOwnSuggestion(el) {
+    const text = el && ownSuggestions.get(el);
+    return Boolean(text) && normalizeText(composerText(el)) === normalizeText(text);
+  }
+
+  const usedKey = (conv, replyId) => `k:${conv}:${replyId}`;
+
+  async function usedReplies(conv, state) {
+    if (!state.used) {
+      const keys = replies.items.map((r) => usedKey(conv, r.id));
+      const got = keys.length ? await chrome.storage.local.get(keys) : {};
+      state.used = new Set(replies.items.filter((r) => got[usedKey(conv, r.id)]).map((r) => r.id));
+    }
+    return state.used;
+  }
+
+  async function markReplyUsed(conv, state, replyId) {
+    (await usedReplies(conv, state)).add(replyId);
+    await chrome.storage.local.set({ [usedKey(conv, replyId)]: Date.now() });
+  }
+
+  function transparent(color) {
+    return !color || color === 'transparent' || /rgba\([^)]*,\s*0(\.0+)?\s*\)$/.test(color);
+  }
+
+  /** O elemento parece um balão de mensagem? (fundo ou borda arredondada, mais estreito que a conversa) */
+  function looksLikeBubble(el, span) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8 || r.width > span.width * 0.85 || r.height > 1200) return false;
+    const st = (el.ownerDocument.defaultView || window).getComputedStyle(el);
+    return !transparent(st.backgroundColor) || parseFloat(st.borderTopLeftRadius) >= 6;
+  }
+
+  function directionHint(el, bubbles) {
+    let node = el;
+    for (let i = 0; node && i < 4; i++, node = parentOf(node)) {
+      if (i > 0 && bubbles.some((o) => o !== el && node.contains(o))) break; // bloco que já tem outros balões
+      const sig = SCREEN.messageAttrs.map((a) => node.getAttribute?.(a) || '').join(' ');
+      const isIn = SCREEN.messageIn.test(sig);
+      const isOut = SCREEN.messageOut.test(sig);
+      if (isIn !== isOut) return isIn ? 'in' : 'out';
+    }
+    return null;
+  }
+
+  /**
+   * Mensagens visíveis da conversa da caixa `composerEl`, de cima para baixo: [{ el, text, dir: 'in'|'out' }].
+   * Balões no meio (avisos do sistema, "conversa transferida"...) ou impossíveis de classificar ficam de fora.
+   */
+  function readTranscript(composerEl) {
+    const doc = composerEl.ownerDocument;
+    const box = composerEl.getBoundingClientRect();
+    // A conversa fica acima da caixa de mensagem, na mesma coluna (a caixa tem a largura da conversa).
+    let column = composerEl;
+    for (let i = 0; i < 6; i++) {
+      const parent = parentOf(column);
+      if (!parent || parent.getBoundingClientRect().width > box.width * 1.6) break;
+      column = parent;
+    }
+    const cr = column.getBoundingClientRect();
+    const span = { left: Math.min(cr.left, box.left), right: Math.max(cr.right, box.right) };
+    span.width = Math.max(span.right - span.left, 1);
+    const inColumn = (r) => r.bottom <= box.top + 2 && r.left >= span.left - 24 && r.right <= span.right + 24;
+
+    let bubbles;
+    if (SCREEN.message) {
+      bubbles = deepQuery(SCREEN.message, doc).filter((el) => isVisible(el) && inColumn(el.getBoundingClientRect()));
+    } else {
+      const leaves = deepElements(doc).filter(
+        (el) =>
+          !el.contains(composerEl) &&
+          !composerEl.contains(el) &&
+          !['SCRIPT', 'STYLE', 'BUTTON', 'TIME', 'svg', 'SVG', 'TEXTAREA', 'INPUT'].includes(el.tagName) &&
+          !el.closest?.('button, [role="button"], time, [contenteditable="true"]') &&
+          [...el.childNodes].some((n) => n.nodeType === 3 && /[\p{L}\p{N}]/u.test(n.nodeValue)),
+      );
+      const near = leaves
+        .map((el) => ({ el, r: el.getBoundingClientRect() }))
+        .filter(({ el, r }) => r.width > 0 && r.height > 0 && inColumn(r) && isVisible(el))
+        .sort((a, b) => b.r.bottom - a.r.bottom)
+        .slice(0, KW_MAX_LEAVES);
+      const found = new Set();
+      for (const { el } of near) {
+        let node = el;
+        for (let i = 0; node && i < 7; i++, node = parentOf(node)) {
+          if (node === column || node.contains(composerEl)) break;
+          if (looksLikeBubble(node, span)) {
+            found.add(node);
+            break;
+          }
+        }
+      }
+      // Balão dentro de balão (ex.: texto com fundo dentro do balão): fica o de fora.
+      bubbles = [...found].filter((b) => ![...found].some((o) => o !== b && o.contains(b)));
+    }
+
+    const mid = span.left + span.width / 2;
+    const out = [];
+    for (const el of bubbles) {
+      const r = el.getBoundingClientRect();
+      let dir = directionHint(el, bubbles);
+      if (!dir) {
+        const center = r.left + r.width / 2;
+        if (Math.abs(center - mid) < span.width * 0.06) continue; // centralizado: aviso do sistema
+        dir = center < mid ? 'in' : 'out';
+      }
+      const text = deepText(el);
+      if (normalizeText(text)) out.push({ el, text, dir, top: r.top });
+    }
+    return out.sort((a, b) => a.top - b.top);
+  }
+
+  const greetingsWritten = new Set(); // saudações que a extensão escreveu/enviou nesta página (texto normalizado)
+  const rememberGreeting = (text) => text && greetingsWritten.add(normalizeText(text));
+  const entryName = () => lastEntries.find((e) => e.key === sel.key)?.name || openConversationName(lastDocs);
+
+  /** Mensagem sua que é a saudação? (escrita pela extensão, ou igual ao modelo em qualquer horário — ex.: modo API) */
+  function greetingMatcher(customerName) {
+    const known = [...greetingsWritten];
+    const name = firstName(customerName);
+    const agentName = String(config.agentName || '').trim();
+    for (const hour of [8, 14, 20]) {
+      for (const customer of new Set([name, ''])) {
+        const g = normalizeText(renderTemplate(config.template, { customerName: customer, agentName, date: new Date(2000, 0, 1, hour) }));
+        if (g) known.push(g);
+      }
+    }
+    return (text) => {
+      const t = normalizeText(text);
+      return Boolean(t) && known.some((g) => t.includes(g));
+    };
+  }
+
+  /** A saudação tem prioridade sobre a resposta por palavra-chave (as duas usam a caixa de mensagem). */
+  function greetingFirst(now) {
+    if (!config.enabled || config.mode === 'api') return false;
+    if (config.mode === 'write') {
+      return Boolean(sel.key) && isNew(sel.key) && !handled.has(sel.key) && now - sel.since < KW_GREETING_FIRST_MS;
+    }
+    return lastEntries.some((e) => isNew(e.key) && !handled.has(e.key)); // auto: cliente novo esperando a saudação
+  }
+
+  async function keywordStep(composer, composerSettled, tickStart) {
+    kwStatus = null;
+    if (!composer.el || !composerSettled || lastAutomationAt >= tickStart) return;
+    const now = Date.now();
+    const conv = composer.convId || sel.key;
+    if (!conv || (sel.since && now - sel.since < OPEN_WAIT_MS)) return; // conversa ainda abrindo
+    const on = config.enabled && replies.enabled;
+    // Desligado: só anota o que já está na conversa, para não responder depois a mensagens que chegaram desligado.
+
+    const messages = readTranscript(composer.el);
+    if (on) kwStatus = { inbound: messages.filter((m) => m.dir === 'in').length, outbound: messages.filter((m) => m.dir === 'out').length };
+
+    // Turno atual do cliente: as mensagens dele depois da última mensagem sua (a saudação não conta como resposta:
+    // no modo automático ela sai antes de você abrir a conversa).
+    const isGreeting = greetingMatcher(entryName());
+    let lastOut = -1;
+    messages.forEach((m, i) => m.dir === 'out' && !isGreeting(m.text) && (lastOut = i));
+    const turn = messages.slice(lastOut + 1).filter((m) => m.dir === 'in');
+
+    let state = kwConvs.get(conv);
+    if (!state) kwConvs.set(conv, (state = { seen: new Set(), used: null }));
+    const fresh = turn.filter((m) => !state.seen.has(normalizeText(m.text)));
+    for (const m of messages) if (m.dir === 'in') state.seen.add(normalizeText(m.text));
+    if (!on) return void kwPending.delete(conv);
+
+    if (fresh.length) {
+      const used = await usedReplies(conv, state);
+      const pendingId = kwPending.get(conv)?.replyId;
+      const skipIds = new Set([...used, ...(pendingId ? [pendingId] : [])]);
+      const best = fresh
+        .flatMap((m) => matchReplies(m.text, replies, { skipIds }))
+        .sort((a, b) => b.weight - a.weight || a.order - b.order)[0];
+      if (best && !pendingId) kwPending.set(conv, { replyId: best.reply.id, keyword: best.keyword, at: now });
+    }
+
+    const pending = kwPending.get(conv);
+    if (!pending) return;
+    if (now - pending.at > KW_PENDING_MS) return void kwPending.delete(conv);
+    if (greetingFirst(now) || now - lastUserActivity < KW_IDLE_MS) return;
+    if (composerText(composer.el).trim()) return; // tem texto na caixa (seu ou a saudação): espera ficar vazia
+
+    kwPending.delete(conv);
+    const reply = replies.items.find((r) => r.id === pending.replyId && r.enabled !== false);
+    if (!reply || (await usedReplies(conv, state)).has(reply.id)) return; // desativada/apagada nesse meio-tempo
+    await markReplyUsed(conv, state, reply.id); // marca antes: nunca duas vezes na mesma conversa
+
+    const customer = firstName(entryName());
+    const text = renderTemplate(reply.text, { customerName: customer, agentName: String(config.agentName || '').trim(), date: new Date() });
+    if (!text) return;
+    const ok = await insertAndCheck(composer.el, text);
+    if (ok) ownSuggestions.set(composer.el, text);
+    log(
+      ok
+        ? { mode: 'keyword', ok, action: 'sugerida', customer, keyword: pending.keyword, text }
+        : { mode: 'keyword', ok, customer, keyword: pending.keyword, error: 'não consegui escrever a resposta na caixa de mensagem' },
+    );
   }
 
   // ------------------------------------------------------------ laço principal
@@ -780,10 +1027,14 @@
       send: Boolean(composer.send),
       selection: selected.length === 1,
       note,
+      ...(kwStatus ? { inbound: kwStatus.inbound } : {}),
     });
-    if (!active || !list) return;
-    if (config.mode === 'write') await writeMode(entries, composer, selected.length > 0, composerSettled);
-    else if (config.mode === 'auto') await autoMode(entries, composer);
+    if (active && list) {
+      if (config.mode === 'write') await writeMode(entries, composer, selected.length > 0, composerSettled);
+      else if (config.mode === 'auto') await autoMode(entries, composer);
+    }
+    // Depois da saudação; se ela mexeu na tela nesta volta, a resposta por palavra-chave espera a próxima.
+    await keywordStep(composer, composerSettled, now);
   }
 
   async function loop() {
@@ -798,5 +1049,5 @@
     if (!stopped) setTimeout(loop, TICK_MS);
   }
 
-  loadConfig().then(loop, loop);
+  Promise.all([loadConfig(), loadReplies()]).then(loop, loop);
 })();

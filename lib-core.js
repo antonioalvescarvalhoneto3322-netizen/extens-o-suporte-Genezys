@@ -184,7 +184,152 @@
     return now - t <= windowMs;
   }
 
+  // ------------------------------------------------------------ respostas por palavra-chave
+  // Ficam em chrome.storage.local, na chave REPLIES_KEY (separada de "config", que continua igual):
+  //   { enabled: true, items: [{ id, keywords: ['esqueci a senha', ...], text, enabled, createdAt, updatedAt }] }
+  // A ordem de "items" é a ordem da lista na extensão (usada para desempatar).
+
+  const REPLIES_KEY = 'replies';
+  const MAX_KEYWORDS = 30;
+  const MAX_KEYWORD_LEN = 80;
+  const MAX_REPLY_LEN = 1000;
+
+  /** Exemplos colocados só na primeira instalação (o usuário pode editar ou apagar). */
+  const DEFAULT_REPLIES = [
+    { keywords: ['esqueci a senha'], text: 'Entendi! Qual é o modelo do seu certificado digital?' },
+    { keywords: ['certificado vencido'], text: 'Vou te ajudar com isso! Seu certificado é A1 ou A3?' },
+    { keywords: ['instalar certificado'], text: 'Claro! Em qual sistema operacional deseja instalar o certificado?' },
+  ];
+
+  /**
+   * Texto para comparar: sem acentos, minúsculo, só letras e números separados por um espaço.
+   * "Esqueci a SENHA!!" -> "esqueci a senha"; "não consigo" -> "nao consigo"
+   */
+  function normalizeText(s) {
+    return String(s ?? '')
+      .normalize('NFKD')
+      .replace(/\p{M}/gu, '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+  }
+
+  /**
+   * Palavra-chave como fica salva: normalizada, mas com "*" no fim mantido (curinga de final de palavra).
+   * "Certificad*" -> "certificad*"; "  *** " -> ""
+   */
+  function normalizeKeyword(kw) {
+    const raw = String(kw ?? '').trim();
+    const wildcard = /\*\s*$/.test(raw);
+    const base = normalizeText(raw.replace(/\*/g, ' ')).slice(0, MAX_KEYWORD_LEN).trim();
+    return base ? base + (wildcard ? '*' : '') : '';
+  }
+
+  /** "esqueci a senha, perdi a senha\nsenha bloqueada" -> lista de palavras-chave como o usuário escreveu (sem repetidas). */
+  function parseKeywords(input) {
+    const parts = Array.isArray(input) ? input : String(input ?? '').split(/[,;\n]+/);
+    const out = [];
+    const seen = new Set();
+    for (const part of parts) {
+      const kw = String(part ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_KEYWORD_LEN);
+      const norm = normalizeKeyword(kw);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(kw);
+      if (out.length >= MAX_KEYWORDS) break;
+    }
+    return out;
+  }
+
+  const newId = () =>
+    typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `r${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+
+  function makeReply({ keywords, text, enabled = true } = {}, now = Date.now()) {
+    return {
+      id: newId(),
+      keywords: parseKeywords(keywords),
+      text: String(text ?? '').trim().slice(0, MAX_REPLY_LEN),
+      enabled: enabled !== false,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  const defaultRepliesStore = () => ({ enabled: true, items: DEFAULT_REPLIES.map((r) => makeReply(r, 0)) });
+
+  /** Lê o que veio do armazenamento sem confiar no formato (versões futuras, edição manual...). */
+  function normalizeRepliesStore(stored) {
+    if (stored == null) return defaultRepliesStore();
+    const items = [];
+    const ids = new Set();
+    for (const raw of Array.isArray(stored.items) ? stored.items : []) {
+      if (!raw || typeof raw !== 'object') continue;
+      const keywords = parseKeywords(raw.keywords || []);
+      const text = String(raw.text ?? '').trim().slice(0, MAX_REPLY_LEN);
+      let id = typeof raw.id === 'string' && raw.id ? raw.id : newId();
+      if (ids.has(id)) id = newId();
+      ids.add(id);
+      items.push({
+        ...raw,
+        id,
+        keywords,
+        text,
+        enabled: raw.enabled !== false,
+        createdAt: Number(raw.createdAt) || 0,
+        updatedAt: Number(raw.updatedAt) || 0,
+      });
+    }
+    return { ...stored, enabled: stored.enabled !== false, items };
+  }
+
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  /** Palavra-chave encontrada como palavra(s) inteira(s)? "senha" acha "minha senha!" mas não "senhas" nem "contrasenha". */
+  function keywordRegex(normKeyword) {
+    const wildcard = normKeyword.endsWith('*');
+    const base = wildcard ? normKeyword.slice(0, -1) : normKeyword;
+    return new RegExp(`(?:^| )${escapeRegex(base)}${wildcard ? '[\\p{L}\\p{N}]*' : ''}(?= |$)`, 'u');
+  }
+
+  /**
+   * Todas as correspondências de respostas ATIVAS numa mensagem, da melhor para a pior. Regra (previsível):
+   *   1. a palavra-chave mais específica (mais longa) ganha: "certificado vencido" ganha de "certificado";
+   *   2. empate: a resposta que está mais acima na lista.
+   * Cada resposta aparece uma vez só (com a melhor palavra-chave dela). `skipIds`: respostas a ignorar.
+   */
+  function matchReplies(message, store, { skipIds } = {}) {
+    const text = normalizeText(message);
+    if (!text || !store || store.enabled === false) return [];
+    const found = [];
+    (store.items || []).forEach((item, order) => {
+      if (!item || item.enabled === false || !String(item.text ?? '').trim()) return;
+      if (skipIds && skipIds.has(item.id)) return;
+      let best = null;
+      for (const kw of item.keywords || []) {
+        const norm = normalizeKeyword(kw);
+        if (!norm || !keywordRegex(norm).test(text)) continue;
+        const weight = norm.replace(/\*$/, '').length;
+        if (!best || weight > best.weight) best = { keyword: kw, weight };
+      }
+      if (best) found.push({ reply: item, keyword: best.keyword, weight: best.weight, order });
+    });
+    return found.sort((a, b) => b.weight - a.weight || a.order - b.order);
+  }
+
+  /** A melhor resposta para a mensagem (ou null). */
+  const findReply = (message, store, opts) => matchReplies(message, store, opts)[0] || null;
+
   globalThis.SaudacaoLib = {
+    REPLIES_KEY,
+    DEFAULT_REPLIES,
+    MAX_REPLY_LEN,
+    normalizeText,
+    normalizeKeyword,
+    parseKeywords,
+    makeReply,
+    normalizeRepliesStore,
+    matchReplies,
+    findReply,
     REGIONS,
     DEFAULT_TEMPLATE,
     DEFAULT_CONFIG,

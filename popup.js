@@ -238,7 +238,13 @@ function renderLog(log = []) {
     who.textContent = entry.customer || 'Cliente';
     const result = document.createElement('span');
     result.className = entry.ok ? 'ok' : 'err';
-    result.textContent = !entry.ok ? ' ✗ falhou' : entry.action === 'escrita' ? ' ✎ escrita para você enviar' : ' ✓ enviada';
+    result.textContent = !entry.ok
+      ? ' ✗ falhou'
+      : entry.action === 'sugerida'
+        ? ` ✎ resposta${entry.keyword ? ` “${entry.keyword}”` : ''} escrita para você enviar`
+        : entry.action === 'escrita'
+          ? ' ✎ escrita para você enviar'
+          : ' ✓ enviada';
     line.append(who, result);
     const detail = document.createElement('span');
     detail.className = 'text';

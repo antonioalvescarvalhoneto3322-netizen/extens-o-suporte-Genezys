@@ -68,6 +68,53 @@
     </div>
   </section>
 
+  <details id="kw" class="card">
+    <summary>Respostas por palavra-chave <span id="kw-count" class="muted kw-count"></span></summary>
+    <div class="kw-body">
+      <div class="kw-head">
+        <p class="small muted kw-help">Quando o cliente escrever uma palavra-chave na conversa aberta, a resposta aparece escrita na caixa de mensagem para você conferir e enviar.</p>
+        <label class="switch" title="Ligar / desligar as respostas por palavra-chave">
+          <input type="checkbox" id="kw-enabled" aria-label="Respostas por palavra-chave ligadas">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <p id="kw-screen" class="small muted kw-screen" hidden></p>
+
+      <div class="kw-tools">
+        <input id="kw-search" type="search" placeholder="Pesquisar palavra-chave ou resposta…" autocomplete="off" aria-label="Pesquisar respostas">
+        <button type="button" id="kw-new" class="primary">Nova</button>
+      </div>
+
+      <form id="kw-form" class="kw-form" hidden>
+        <label class="label" for="kw-keywords">Palavras-chave <span class="muted">(separe por vírgula ou uma por linha)</span></label>
+        <textarea id="kw-keywords" rows="2" maxlength="2000" spellcheck="false" placeholder="ex.: esqueci a senha, perdi a senha"></textarea>
+        <label class="label" for="kw-text">Resposta</label>
+        <textarea id="kw-text" rows="3" maxlength="1000" spellcheck="true" placeholder="ex.: Entendi! Qual é o modelo do seu certificado digital?"></textarea>
+        <div class="chips">
+          <span class="muted">Inserir:</span>
+          <button type="button" class="kw-chip" data-var="{cliente}" title="Primeiro nome do cliente. Se o nome não aparecer, ele some da frase">{cliente}</button>
+          <button type="button" class="kw-chip" data-var="{saudacao}" title="Vira Bom dia, Boa tarde ou Boa noite conforme o horário">{saudacao}</button>
+          <button type="button" class="kw-chip" data-var="{agente}" title="Seu nome">{agente}</button>
+        </div>
+        <p id="kw-form-msg" class="warning" hidden></p>
+        <div class="row">
+          <label class="kw-active"><input type="checkbox" id="kw-item-enabled" checked> Ativa</label>
+          <button type="button" id="kw-cancel" class="ghost">Cancelar</button>
+          <button type="submit" id="kw-save" class="primary">Salvar</button>
+        </div>
+      </form>
+
+      <ul id="kw-list" class="kw-list"></ul>
+
+      <div class="kw-test">
+        <label class="label-small" for="kw-try">Testar uma mensagem do cliente</label>
+        <input id="kw-try" type="text" autocomplete="off" placeholder="ex.: Bom dia, esqueci a senha do certificado">
+        <p id="kw-try-result" class="small muted"></p>
+      </div>
+      <p class="small muted kw-rules">Regras: não diferencia maiúsculas, minúsculas e acentos; só acha palavras inteiras (“senha” não acha “senhas”, a não ser que você escreva “senha*”). Se várias combinarem, vale a palavra-chave mais longa; empate: a resposta mais acima na lista. Cada resposta é sugerida no máximo uma vez por conversa, e nunca por cima do que já está escrito.</p>
+    </div>
+  </details>
+
   <details id="setup" class="card">
     <summary>Conexão com o Genesys (modo API)</summary>
     <div class="setup-body">
@@ -109,5 +156,6 @@
   </section>
 </main>
 <script type="module" src="popup.js"></script>
+<script type="module" src="replies-ui.js"></script>
 </body>
 </html>

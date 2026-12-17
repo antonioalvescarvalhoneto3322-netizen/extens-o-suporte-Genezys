@@ -1,0 +1,447 @@
+// Teste de ponta a ponta: carrega a extensão de verdade no Chromium, abre a tela de mentira do Genesys
+// (tests/fake-genesys.mjs) e confere as funcionalidades antigas e as novas.
+//   node tests/e2e.mjs
+import { createRequire } from 'node:module';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GADGET_HTML, MAIN_HTML, ORIGIN } from './fake-genesys.mjs';
+
+// Playwright instalado globalmente (require) ou no projeto.
+const { chromium } = createRequire(import.meta.url)('playwright');
+
+const EXT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const results = [];
+
+async function step(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    results.push({ name, ok: true, ms: Date.now() - t0 });
+    console.log(`  ✓ ${name} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  } catch (e) {
+    results.push({ name, ok: false, error: e.message });
+    console.log(`  ✗ ${name}\n      ${e.message.split('\n').join('\n      ')}`);
+  }
+}
+
+async function until(fn, timeout = 15000, label = 'condição') {
+  const end = Date.now() + timeout;
+  let last;
+  while (Date.now() < end) {
+    last = await fn();
+    if (last) return last;
+    await sleep(200);
+  }
+  throw new Error(`tempo esgotado esperando: ${label} (último valor: ${JSON.stringify(last)})`);
+}
+
+const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesys-ext-'));
+const context = await chromium.launchPersistentContext(userDataDir, {
+  headless: true,
+    channel: 'chromium', // o headless "novo" (o headless-shell não carrega extensões)
+  args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
+  viewport: { width: 1100, height: 700 },
+});
+
+await context.route(`${ORIGIN}/**`, (route) => {
+  const url = new URL(route.request().url());
+  const body = url.pathname.startsWith('/gadget') ? GADGET_HTML : MAIN_HTML;
+  route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body });
+});
+
+let [worker] = context.serviceWorkers();
+if (!worker) worker = await context.waitForEvent('serviceworker');
+const extId = new URL(worker.url()).hostname;
+
+const storage = {
+  get: (keys) => worker.evaluate((k) => chrome.storage.local.get(k), keys),
+  set: (obj) => worker.evaluate((o) => chrome.storage.local.set(o), obj),
+};
+const log = async () => (await storage.get('log')).log || [];
+
+const AGENT = 'Ana';
+const TEMPLATE = '{saudacao}, {cliente}! Meu nome é {agente} e vou cuidar do seu atendimento. Como posso te ajudar?';
+const R_SENHA = 'Entendi! Qual é o modelo do seu certificado digital?';
+const R_VENCIDO = 'Vou te ajudar com isso! Seu certificado é A1 ou A3?';
+const R_INSTALAR = 'Claro! Em qual sistema operacional deseja instalar o certificado?';
+
+console.log(`Extensão carregada: ${extId}`);
+
+// ------------------------------------------------------------ instalação
+await step('instalação: config padrão e exemplos de respostas criados', async () => {
+  const s = await until(async () => {
+    const r = await storage.get(['config', 'replies']);
+    return r.config && r.replies ? r : null;
+  }, 5000, 'config + replies');
+  assert.equal(s.config.mode, 'write');
+  assert.equal(s.config.enabled, true);
+  assert.equal(s.replies.enabled, true);
+  assert.deepEqual(s.replies.items.map((i) => i.text), [R_SENHA, R_VENCIDO, R_INSTALAR]);
+});
+
+// Configuração antiga de um usuário (precisa continuar valendo)
+await storage.set({ config: { enabled: true, mode: 'write', region: '', clientId: '', template: TEMPLATE, delaySec: 1, agentName: AGENT }, enabledAt: Date.now() - 1000 });
+
+// ------------------------------------------------------------ tela do Genesys
+const page = await context.newPage();
+await page.goto(`${ORIGIN}/directory/`);
+const gadget = (conv) => page.frames().find((f) => f.url().includes(`conv=${conv}`));
+const editorText = (conv) => gadget(conv).evaluate(() => window.editorText());
+const send = async (conv) => {
+  await sleep(1000); // uma pessoa leva pelo menos isso para ler e confirmar (insertAndCheck confere o texto em 400 ms)
+  await gadget(conv).click('[data-automation-id="send-message-button"]');
+  await until(async () => (await editorText(conv)) === '', 3000, 'caixa vazia depois de enviar');
+};
+const customerSays = (conv, text) => gadget(conv).evaluate((t) => window.customerSays(t), text);
+const quiet = async (conv, ms = 4000) => {
+  await sleep(ms);
+  return editorText(conv);
+};
+
+const C1 = '11111111-1111-4111-8111-111111111111';
+const C2 = '22222222-2222-4222-8222-222222222222';
+const C3 = '33333333-3333-4333-8333-333333333333';
+const C4 = '44444444-4444-4444-8444-444444444444';
+
+await step('tela: extensão vê a lista (status no popup)', async () => {
+  await until(async () => (await worker.evaluate(() => chrome.storage.session.get('screen'))).screen?.list, 10000, 'screen.list');
+});
+await sleep(8500); // a lista precisa ficar estável (SETTLE_MS) para cards novos contarem como cliente novo
+
+// ------------------------------------------------------------ regressão: modo "Escrever para eu enviar" + palavra-chave
+await step('modo escrever: saudação aparece escrita ao abrir cliente novo (antes da resposta por palavra-chave)', async () => {
+  await page.evaluate(([c]) => window.addClient('Maria Silva', c, 'Bom dia, ESQUECI A SENHA do certificado'), [C1]);
+  await sleep(1500);
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  const text = await until(async () => (await editorText(C1)) || null, 10000, 'saudação escrita');
+  assert.match(text, /^(Bom dia|Boa tarde|Boa noite), Maria! Meu nome é Ana e vou cuidar do seu atendimento\. Como posso te ajudar\?$/);
+  assert.equal(await quiet(C1, 2500), text, 'nada foi enviado nem trocado sozinho');
+});
+
+await step('palavra-chave: depois que você envia a saudação, a resposta de "esqueci a senha" aparece para confirmar', async () => {
+  await send(C1);
+  const text = await until(async () => (await editorText(C1)) || null, 8000, 'resposta escrita');
+  assert.equal(text, R_SENHA);
+  await sleep(2500);
+  assert.equal(await editorText(C1), R_SENHA, 'continua só escrita (não envia sozinha)');
+  const sent = await gadget(C1).evaluate(() => window.sent.length);
+  assert.equal(sent, 1, 'só a saudação foi enviada');
+  const l = await log();
+  assert.equal(l[0].action, 'sugerida');
+  assert.equal(l[0].keyword, 'esqueci a senha');
+  assert.equal(l[1].action, 'escrita');
+});
+
+await step('palavra-chave: nova mensagem com acento/maiúsculas no meio da frase ("Meu CERTIFICADO VENCÍDO...")', async () => {
+  await send(C1);
+  await customerSays(C1, 'É A3. Mas o meu CERTIFICADO VENCÍDO ontem, e agora?');
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta vencido'), R_VENCIDO);
+});
+
+await step('palavra-chave: não repete a mesma resposta na conversa', async () => {
+  await send(C1);
+  await customerSays(C1, 'esqueci a senha de novo kkk');
+  assert.equal(await quiet(C1), '', 'não sugeriu "esqueci a senha" pela segunda vez');
+});
+
+await step('palavra-chave: várias de uma vez — já usadas ficam de fora, vale a próxima', async () => {
+  await customerSays(C1, 'certificado vencido, quero instalar certificado novo');
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta instalar'), R_INSTALAR);
+  await send(C1);
+});
+
+await step('palavra-chave: mensagem sem correspondência e palavra parecida ("senhas") não disparam', async () => {
+  const items = (await storage.get('replies')).replies.items;
+  await storage.set({ replies: { enabled: true, items: [...items, { id: 'x-senha', keywords: ['senha'], text: 'Resposta senha', enabled: true }] } });
+  await sleep(500);
+  await customerSays(C1, 'obrigado, tudo certo');
+  await customerSays(C1, 'vou trocar as senhas depois');
+  assert.equal(await quiet(C1), '');
+});
+
+await step('palavra-chave: não escreve por cima do que você está digitando', async () => {
+  await customerSays(C1, 'qual minha senha?');
+  await gadget(C1).click('.ProseMirror');
+  await page.keyboard.type('Estou verificando');
+  await sleep(4000);
+  assert.equal(await editorText(C1), 'Estou verificando');
+  await send(C1); // a resposta pendente entra quando a caixa fica vazia
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta senha depois'), 'Resposta senha');
+  await send(C1);
+});
+
+await step('palavra-chave: aviso do sistema no meio da tela não conta como cliente', async () => {
+  const items = (await storage.get('replies')).replies.items;
+  await storage.set({ replies: { enabled: true, items: [...items, { id: 'x-transf', keywords: ['transferida'], text: 'nao devia', enabled: true }] } });
+  await sleep(500);
+  await gadget(C1).evaluate(() => window.systemSays('Conversa transferida'));
+  assert.equal(await quiet(C1), '');
+});
+
+await step('palavra-chave: resposta desativada não dispara; ativada volta a disparar', async () => {
+  const items = (await storage.get('replies')).replies.items.map((i) => ({ ...i, enabled: i.id !== 'x-boleto' }));
+  items.push({ id: 'x-boleto', keywords: ['boleto'], text: 'Segue o boleto', enabled: false });
+  await storage.set({ replies: { enabled: true, items } });
+  await sleep(500);
+  await customerSays(C1, 'manda o boleto');
+  assert.equal(await quiet(C1), '', 'desativada');
+  await storage.set({ replies: { enabled: true, items: items.map((i) => (i.id === 'x-boleto' ? { ...i, enabled: true } : i)) } });
+  await customerSays(C1, 'cadê o boleto?');
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'boleto ativo'), 'Segue o boleto');
+  await send(C1);
+});
+
+await step('palavra-chave: painel desligado não dispara', async () => {
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-nf', keywords: ['nota fiscal'], text: 'Nota', enabled: true });
+  await storage.set({ replies: { ...r, enabled: false } });
+  await sleep(500);
+  await customerSays(C1, 'preciso da nota fiscal');
+  assert.equal(await quiet(C1), '');
+  await storage.set({ replies: { ...r, enabled: true } });
+});
+
+await step('palavra-chave: pista na classe do balão ("inbound") vale mais que o lado da tela', async () => {
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-dup', keywords: ['segunda via'], text: 'Segunda via: {cliente}', enabled: true });
+  await storage.set({ replies: r });
+  await sleep(500);
+  await gadget(C1).evaluate(() => window.customerSaysHinted('quero a segunda via'));
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta hint'), 'Segunda via: Maria');
+  await send(C1);
+});
+
+await step('saudação pausada (botão geral) também pausa as respostas', async () => {
+  const { config } = await storage.get('config');
+  await storage.set({ config: { ...config, enabled: false } });
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-p', keywords: ['pausa'], text: 'nao devia', enabled: true });
+  await storage.set({ replies: r });
+  await sleep(500);
+  await customerSays(C1, 'teste pausa');
+  assert.equal(await quiet(C1), '');
+  await storage.set({ config: { ...config, enabled: true }, enabledAt: Date.now() });
+  await sleep(1500);
+});
+
+await step('modo escrever: cliente que já recebeu saudação não recebe de novo ao reabrir', async () => {
+  await page.evaluate(([c]) => window.addClient('Pedro Lima', c, 'oi'), [C2]);
+  await sleep(1500);
+  await page.click(`#ember-${C2.slice(0, 8)} button`);
+  const g = await until(async () => (await editorText(C2)) || null, 10000, 'saudação Pedro');
+  assert.match(g, /Pedro! Meu nome é Ana/);
+  await send(C2);
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(2500);
+  await page.click(`#ember-${C2.slice(0, 8)} button`);
+  assert.equal(await quiet(C2, 3500), '');
+});
+
+// ------------------------------------------------------------ regressão: modo "Enviar sozinho"
+await step('modo automático: cliente novo recebe a saudação sozinho e volta para a conversa onde você estava', async () => {
+  const { config } = await storage.get('config');
+  await storage.set({ config: { ...config, mode: 'auto', delaySec: 1 }, enabledAt: Date.now() });
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(1000);
+  await page.evaluate(([c]) => window.addClient('João Souza', c, 'boa tarde, esqueci a senha'), [C3]);
+  await until(() => gadget(C3)?.evaluate(() => window.sent.length).catch(() => 0), 25000, 'saudação automática enviada');
+  const sent = await gadget(C3).evaluate(() => window.sent);
+  assert.match(sent[0], /João! Meu nome é Ana/);
+  await until(
+    () => page.evaluate(([c]) => document.querySelector(`#ember-${c.slice(0, 8)}`).classList.contains('is-selected'), [C1]),
+    8000,
+    'voltou para Maria',
+  );
+  const l = await log();
+  assert.equal(l.find((e) => e.action === 'enviada')?.customer, 'João');
+});
+
+await step('modo automático + palavra-chave: resposta ao "esqueci a senha" do João fica escrita (não é enviada sozinha)', async () => {
+  await page.click(`#ember-${C3.slice(0, 8)} button`);
+  assert.equal(await until(async () => (await editorText(C3)) || null, 8000, 'resposta João'), R_SENHA);
+  await sleep(2500);
+  assert.equal((await gadget(C3).evaluate(() => window.sent)).length, 1, 'só a saudação foi enviada');
+});
+
+await step('modo automático: resposta sugerida esperando confirmação não trava a saudação de outro cliente', async () => {
+  // A caixa do João tem a resposta sugerida (não confirmada). Chega a Clara.
+  await page.evaluate(([c]) => window.addClient('Clara Dias', c, 'olá'), [C4]);
+  await until(() => gadget(C4)?.evaluate(() => window.sent.length).catch(() => 0), 25000, 'saudação Clara');
+  assert.match((await gadget(C4).evaluate(() => window.sent))[0], /Clara! Meu nome é Ana/);
+  assert.equal(await editorText(C3), R_SENHA, 'a sugestão continua na conversa do João');
+});
+
+await step('modo automático: texto digitado por você continua bloqueando (comportamento antigo preservado)', async () => {
+  await until(
+    () => page.evaluate(([c]) => document.querySelector(`#ember-${c.slice(0, 8)}`).classList.contains('is-selected'), [C3]),
+    8000,
+    'voltou para João',
+  );
+  await gadget(C3).click('.ProseMirror');
+  await page.keyboard.press('End');
+  await page.keyboard.type(' (editado)');
+  const C5 = '55555555-5555-4555-8555-555555555555';
+  await page.evaluate(([c]) => window.addClient('Bruno Reis', c, 'oi'), [C5]);
+  await sleep(9000);
+  assert.equal((await gadget(C5).evaluate(() => window.sent)).length, 0, 'não abriu outro cliente com seu rascunho na caixa');
+  const { screen } = await worker.evaluate(() => chrome.storage.session.get('screen'));
+  assert.match(screen.note, /esperando você enviar ou apagar/);
+  await send(C3);
+  await until(() => gadget(C5).evaluate(() => window.sent.length), 25000, 'saudação Bruno depois de liberar');
+});
+
+await step('modo API: as respostas por palavra-chave continuam funcionando na tela', async () => {
+  const { config } = await storage.get('config');
+  await storage.set({ config: { ...config, mode: 'api' } });
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-api', keywords: ['cancelar pedido'], text: 'Qual o número do pedido?', enabled: true });
+  await storage.set({ replies: r });
+  await send(C3);
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(1500);
+  await customerSays(C1, 'quero CANCELAR o pedido... digo, cancelar pedido');
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta modo API'), 'Qual o número do pedido?');
+  await send(C1);
+  await storage.set({ config: { ...config, mode: 'auto' } });
+});
+
+// ------------------------------------------------------------ popup
+const popup = await context.newPage();
+await popup.goto(`chrome-extension://${extId}/popup.html`);
+
+await step('popup: telas antigas carregam a configuração salva (modo, mensagem, nome, pausa)', async () => {
+  await popup.waitForSelector('#template');
+  assert.equal(await popup.inputValue('#template'), TEMPLATE);
+  assert.equal(await popup.inputValue('#agent-name'), AGENT);
+  assert.equal(await popup.isChecked('input[name="mode"][value="auto"]'), true);
+  assert.equal(await popup.isChecked('#enabled'), true);
+  const logText = await popup.textContent('#log');
+  assert.match(logText, /enviada/);
+  assert.match(logText, /resposta “[^”]+” escrita para você enviar/);
+});
+
+await step('popup: salvar a saudação e trocar de modo continuam funcionando', async () => {
+  await popup.fill('#template', 'Olá {cliente}, aqui é {agente}.');
+  await popup.click('#save');
+  await until(async () => (await storage.get('config')).config.template === 'Olá {cliente}, aqui é {agente}.', 3000, 'template salvo');
+  await popup.click('input[name="mode"][value="write"] + span');
+  await until(async () => (await storage.get('config')).config.mode === 'write', 3000, 'modo salvo');
+  const { replies } = await storage.get('replies');
+  assert.ok(replies.items.length >= 3, 'respostas intactas');
+  // os botões de variável da saudação não mexem nas respostas e vice-versa
+  await popup.click('.chip[data-var="{cliente}"]');
+  assert.match(await popup.inputValue('#template'), /\{cliente\}$/);
+  await popup.fill('#template', TEMPLATE);
+  await popup.click('#save');
+});
+
+await step('popup: cadastrar resposta com várias palavras-chave', async () => {
+  await popup.click('#kw summary');
+  await popup.click('#kw-new');
+  await popup.fill('#kw-keywords', 'token travado, token bloqueado\nA3 não reconhece');
+  await popup.fill('#kw-text', 'Vamos resolver! ');
+  await popup.click('.kw-chip[data-var="{cliente}"]');
+  assert.equal(await popup.inputValue('#template'), TEMPLATE, 'chip da resposta não mexe na saudação');
+  await popup.click('#kw-save');
+  const item = await until(async () => (await storage.get('replies')).replies.items.find((i) => i.keywords.includes('token travado')), 3000, 'salvo');
+  assert.deepEqual(item.keywords, ['token travado', 'token bloqueado', 'A3 não reconhece']);
+  assert.equal(item.text, 'Vamos resolver! {cliente}');
+  assert.equal(item.enabled, true);
+  assert.equal(await popup.isHidden('#kw-form'), true);
+});
+
+await step('popup: validação (sem palavra-chave / sem resposta)', async () => {
+  await popup.click('#kw-new');
+  await popup.fill('#kw-keywords', ' , ');
+  await popup.fill('#kw-text', 'x');
+  await popup.click('#kw-save');
+  assert.match(await popup.textContent('#kw-form-msg'), /pelo menos uma palavra-chave/);
+  await popup.fill('#kw-keywords', 'abc');
+  await popup.fill('#kw-text', '   ');
+  await popup.click('#kw-save');
+  assert.match(await popup.textContent('#kw-form-msg'), /Escreva a resposta/);
+  await popup.click('#kw-cancel');
+});
+
+await step('popup: pesquisar (sem acento/maiúsculas, por palavra-chave ou resposta)', async () => {
+  await popup.fill('#kw-search', 'NAO RECONHECE');
+  await until(async () => (await popup.$$('.kw-item')).length === 1, 2000, '1 resultado');
+  await popup.fill('#kw-search', 'sistema operacional');
+  assert.match(await popup.textContent('.kw-item'), /instalar certificado/);
+  await popup.fill('#kw-search', 'zzzz');
+  assert.match(await popup.textContent('#kw-list'), /Nenhuma resposta encontrada/);
+  await popup.fill('#kw-search', '');
+});
+
+await step('popup: editar', async () => {
+  const li = popup.locator('.kw-item', { hasText: 'token travado' });
+  await li.locator('.kw-edit').click();
+  assert.equal(await popup.inputValue('#kw-keywords'), 'token travado, token bloqueado, A3 não reconhece');
+  await popup.fill('#kw-keywords', 'token travado');
+  await popup.fill('#kw-text', 'Texto novo');
+  await popup.click('#kw-save');
+  const item = await until(async () => (await storage.get('replies')).replies.items.find((i) => i.text === 'Texto novo'), 3000, 'editado');
+  assert.deepEqual(item.keywords, ['token travado']);
+});
+
+await step('popup: ativar/desativar', async () => {
+  const li = popup.locator('.kw-item', { hasText: 'Texto novo' });
+  await li.locator('.switch').click();
+  await until(async () => (await storage.get('replies')).replies.items.find((i) => i.text === 'Texto novo').enabled === false, 3000, 'desativada');
+  assert.match(await li.getAttribute('class'), /off/);
+  await li.locator('.switch').click();
+  await until(async () => (await storage.get('replies')).replies.items.find((i) => i.text === 'Texto novo').enabled === true, 3000, 'ativada');
+});
+
+await step('popup: testar mensagem mostra a resposta escolhida', async () => {
+  await popup.fill('#kw-try', 'Bom dia! Meu Certificado Vencido e esqueci a senha');
+  assert.match(await popup.textContent('#kw-try-result'), /“certificado vencido” → Vou te ajudar/);
+  await popup.fill('#kw-try', 'nada a ver');
+  assert.match(await popup.textContent('#kw-try-result'), /Nenhuma resposta ativa/);
+});
+
+await step('popup: excluir pede confirmação', async () => {
+  const li = popup.locator('.kw-item', { hasText: 'Texto novo' });
+  await li.locator('.kw-delete').click();
+  assert.equal(await li.locator('.kw-delete').textContent(), 'Confirmar exclusão');
+  assert.ok((await storage.get('replies')).replies.items.some((i) => i.text === 'Texto novo'), 'ainda não excluiu');
+  await li.locator('.kw-delete').click();
+  await until(async () => !(await storage.get('replies')).replies.items.some((i) => i.text === 'Texto novo'), 3000, 'excluída');
+});
+
+await step('popup: ligar/desligar o recurso', async () => {
+  await popup.click('#kw .kw-head .switch');
+  await until(async () => (await storage.get('replies')).replies.enabled === false, 3000, 'desligado');
+  await popup.click('#kw .kw-head .switch');
+  await until(async () => (await storage.get('replies')).replies.enabled === true, 3000, 'ligado');
+});
+
+await step('persistência: depois de fechar e abrir o navegador, cadastros e configuração continuam', async () => {
+  const before = await storage.get(['config', 'replies']);
+  await context.close();
+  const ctx2 = await chromium.launchPersistentContext(userDataDir, {
+    headless: true,
+    channel: 'chromium', // o headless "novo" (o headless-shell não carrega extensões)
+    args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
+  });
+  let w = ctx2.serviceWorkers()[0];
+  if (!w) w = await ctx2.waitForEvent('serviceworker');
+  const after = await w.evaluate(() => chrome.storage.local.get(['config', 'replies']));
+  assert.deepEqual(after.config, before.config);
+  assert.deepEqual(after.replies, before.replies);
+  const p = await ctx2.newPage();
+  await p.goto(`chrome-extension://${extId}/popup.html`);
+  await p.click('#kw summary');
+  assert.equal(await p.locator('.kw-item').count(), before.replies.items.length);
+  await p.screenshot({ path: path.join(EXT, 'tests', 'popup.png'), fullPage: true });
+  await ctx2.close();
+});
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} passaram`);
+fs.rmSync(userDataDir, { recursive: true, force: true });
+process.exit(failed.length ? 1 : 0);

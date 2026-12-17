@@ -1,6 +1,6 @@
 // Service worker: conecta nas notificações do Genesys Cloud e envia a saudação
 // assim que uma interação de mensagem/chat é conectada a você.
-import { DEFAULT_CONFIG, analyzeConversation, firstName, isFresh, renderTemplate } from './lib.js';
+import { DEFAULT_CONFIG, REPLIES_KEY, analyzeConversation, firstName, isFresh, normalizeRepliesStore, renderTemplate } from './lib.js';
 
 const WATCHDOG_ALARM = 'watchdog';
 const KEEPALIVE_MS = 20_000; // mantém o service worker vivo enquanto o WebSocket estiver aberto
@@ -51,7 +51,8 @@ async function markHandled(id) {
 
 async function pruneHandled() {
   const all = await chrome.storage.local.get(null);
-  const old = Object.keys(all).filter((k) => /^[hs]:/.test(k) && Date.now() - all[k] > HANDLED_TTL_MS);
+  // h: conversa já cumprimentada · k: resposta por palavra-chave já sugerida naquela conversa
+  const old = Object.keys(all).filter((k) => /^[hsk]:/.test(k) && Date.now() - all[k] > HANDLED_TTL_MS);
   if (old.length) await chrome.storage.local.remove(old);
 }
 
@@ -498,12 +499,20 @@ async function saveScreenStatus(sender, status) {
       composer: pick('ok') ? 'ok' : pick('ambiguous') ? 'ambiguous' : 'none',
       send: recent.some((s) => s.send),
       note: recent.map((s) => s.note).find(Boolean) || '',
+      inbound: recent.some((s) => typeof s.inbound === 'number') ? Math.max(...recent.map((s) => s.inbound ?? -1)) : null,
     },
   });
 }
 
 async function saveScreenLog(entry) {
-  await addLog({ ok: Boolean(entry.ok), action: entry.action, customer: entry.customer || '', text: entry.text, error: entry.error });
+  await addLog({
+    ok: Boolean(entry.ok),
+    action: entry.action,
+    customer: entry.customer || '',
+    text: entry.text,
+    error: entry.error,
+    ...(entry.keyword ? { keyword: entry.keyword } : {}),
+  });
   if (!entry.ok && entry.mode === 'auto') {
     await notify(`tela-${Date.now()}`, 'Saudação não enviada', `${entry.customer || 'Cliente'}: ${entry.error}`);
   }
@@ -574,6 +583,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.runtime.onInstalled.addListener(async () => {
   const { config } = await chrome.storage.local.get('config');
   if (!config) await chrome.storage.local.set({ config: { ...DEFAULT_CONFIG } });
+  // Respostas por palavra-chave: só cria os exemplos se nunca existiu nada (não mexe no que você cadastrou).
+  const { [REPLIES_KEY]: replies } = await chrome.storage.local.get(REPLIES_KEY);
+  if (replies == null) await chrome.storage.local.set({ [REPLIES_KEY]: normalizeRepliesStore(undefined) });
   await injectIntoOpenTabs().catch(() => {});
 });
 
