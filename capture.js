@@ -12,6 +12,15 @@ export function captureFrame() {
     'disabled', 'readonly', 'slot', 'part', 'value-type', 'autocomplete',
   ]);
   const TEXT_TAGS = new Set(['button', 'label', 'legend', 'summary']);
+  const PERSON_LABEL = new Set(['aria-label', 'title', 'alt', 'aria-description']);
+  const isAvatar = (el) => {
+    for (let node = el, i = 0; node && i < 6; i++) {
+      const id = `${node.tagName || ''} ${node.getAttribute?.('data-automation-id') || ''} ${node.getAttribute?.('class') || ''}`;
+      if (/avatar/i.test(id)) return true;
+      node = node.parentElement || node.getRootNode?.().host || null;
+    }
+    return false;
+  };
   const TEXT_ROLES = new Set(['button', 'menuitem', 'switch', 'checkbox']);
 
   // Remove dados pessoais: IDs, e-mails, telefones e nomes próprios ("Maria Silva", "João da Costa").
@@ -43,7 +52,10 @@ export function captureFrame() {
       const n = a.name;
       if (n === 'id' || n === 'class' || n === 'style') continue;
       if (KEEP.has(n) || n.startsWith('data-') || n.startsWith('aria-')) {
-        attrs.push(a.value === '' ? n : `${n}="${short(a.value, 50)}"`);
+        // Rótulos de foto/avatar trazem o nome completo do cliente, às vezes em minúsculas ("maria silva | (11) …"),
+        // que o filtro de nomes próprios não pega: troca o rótulo inteiro.
+        const personal = PERSON_LABEL.has(n) && (a.value.includes('|') || isAvatar(el));
+        attrs.push(a.value === '' ? n : `${n}="${personal ? '<nome>' : short(a.value, 50)}"`);
       } else if (n === 'src' || n === 'href' || n === 'action') {
         try {
           const u = new URL(a.value, location.href);

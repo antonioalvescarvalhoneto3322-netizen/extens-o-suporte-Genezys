@@ -52,11 +52,19 @@
     sendLabel: /^(enviar|send)( mensagem| message)?$/i,
     itemRoles: /^(option|listitem|tab|treeitem|row|button|link|gridcell)$/i,
     conversationAttr: /conversation|interaction|conversa|intera/i,
-    // Mensagens da conversa aberta (respostas por palavra-chave). Ficam no mesmo iframe da caixa de mensagem, acima
-    // dela. message: seletor exato de um balão de mensagem, se conhecido (vazio = detecção automática pelos balões).
-    message: '',
-    // Pistas de quem escreveu, nas classes/atributos do balão (e dos elementos logo acima dele). Sem pista, vale o
-    // lado da tela: balão à esquerda = cliente, à direita = você.
+    // Mensagens da conversa aberta (respostas por palavra-chave), no mesmo iframe messaging-gadget da caixa de
+    // mensagem (capturas de 14/12/2026):
+    //   [data-automation-id="message-history"]
+    //     div._messageGroupContainer_…[._outbound_…]          bloco de um remetente (_outbound_ = você ou o bot)
+    //       div._messageBubble_…[._outbound_…][._bot_…] [data-automation-id="message-group-message"]
+    //         [data-automation-id="messaging-gadget-message-textbody"]   o texto (anexos não têm)
+    //   p [data-automation-id="message-history-system-message"]   aviso do sistema (não é balão)
+    message: '[data-automation-id="message-group-message"]',
+    messageText: '[data-automation-id="messaging-gadget-message-textbody"]',
+    messageOutClass: /(^|\s)_?outbound(_|\s|$)/i, // no balão ou no bloco do remetente
+    messageBotClass: /(^|\s)_?bot(_|\s|$)/i,
+    // Se o Genesys mudar e o seletor acima não achar nada: detecção automática pelos balões. Pistas de quem
+    // escreveu nas classes/atributos; sem pista, vale o lado da tela: à esquerda = cliente, à direita = você.
     messageIn: /(^|[\s_:-])(inbound|incoming|received|customer|external|remote|contact|visitor|end-?user|cliente)([\s_:-]|$)/i,
     messageOut: /(^|[\s_:-])(outbound|outgoing|sent|agent|internal|local|self|own|mine|agente)([\s_:-]|$)/i,
     messageAttrs: ['class', 'data-automation-id', 'data-testid', 'data-direction', 'data-purpose', 'data-sender', 'data-author', 'data-type'],
@@ -785,7 +793,7 @@
   const kwConvs = new Map(); // conversa -> { seen: Set(textos já vistos), used: Set(ids) | null }
   const kwPending = new Map(); // conversa -> { replyId, keyword, at }
   const ownSuggestions = new WeakMap(); // caixa de mensagem -> texto que a extensão escreveu
-  let kwStatus = null; // { inbound, outbound } da conversa aberta (aparece no popup)
+  let kwStatus = null; // { inbound, outbound, bot } da conversa aberta (aparece no popup)
 
   async function loadReplies() {
     const r = await chrome.storage.local.get(REPLIES_KEY);
@@ -846,8 +854,27 @@
    * Mensagens visíveis da conversa da caixa `composerEl`, de cima para baixo: [{ el, text, dir: 'in'|'out' }].
    * Balões no meio (avisos do sistema, "conversa transferida"...) ou impossíveis de classificar ficam de fora.
    */
+  /**
+   * Leitura pelos seletores do Genesys. dir: 'in' = cliente · 'out' = você · 'bot' = robô de atendimento.
+   * null se a tela não tem esses elementos (aí entra a detecção automática).
+   */
+  function readHistoryExact(doc) {
+    const bubbles = deepQuery(SCREEN.message, doc);
+    if (!bubbles.length) return null;
+    return bubbles.map((el) => {
+      const classes = [];
+      for (let node = el, i = 0; node && i < 3; i++, node = parentOf(node)) classes.push(node.getAttribute?.('class') || '');
+      const sig = classes.join(' ');
+      const dir = SCREEN.messageOutClass.test(sig) ? (SCREEN.messageBotClass.test(sig) ? 'bot' : 'out') : 'in';
+      const body = deepQuery(SCREEN.messageText, el)[0];
+      return { el, text: body ? deepText(body) : '', dir };
+    });
+  }
+
   function readTranscript(composerEl) {
     const doc = composerEl.ownerDocument;
+    const exact = SCREEN.message ? readHistoryExact(doc) : null;
+    if (exact) return exact;
     const box = composerEl.getBoundingClientRect();
     // A conversa fica acima da caixa de mensagem, na mesma coluna (a caixa tem a largura da conversa).
     let column = composerEl;
@@ -862,9 +889,7 @@
     const inColumn = (r) => r.bottom <= box.top + 2 && r.left >= span.left - 24 && r.right <= span.right + 24;
 
     let bubbles;
-    if (SCREEN.message) {
-      bubbles = deepQuery(SCREEN.message, doc).filter((el) => isVisible(el) && inColumn(el.getBoundingClientRect()));
-    } else {
+    {
       const leaves = deepElements(doc).filter(
         (el) =>
           !el.contains(composerEl) &&
@@ -949,10 +974,12 @@
     // Desligado: só anota o que já está na conversa, para não responder depois a mensagens que chegaram desligado.
 
     const messages = readTranscript(composer.el);
-    if (on) kwStatus = { inbound: messages.filter((m) => m.dir === 'in').length, outbound: messages.filter((m) => m.dir === 'out').length };
+    const count = (dir) => messages.filter((m) => m.dir === dir).length;
+    if (on) kwStatus = { inbound: count('in'), outbound: count('out'), bot: count('bot') };
 
-    // Turno atual do cliente: as mensagens dele depois da última mensagem sua (a saudação não conta como resposta:
-    // no modo automático ela sai antes de você abrir a conversa).
+    // Turno atual do cliente: as mensagens dele depois da última mensagem sua. Não contam como resposta: a saudação
+    // (no modo automático ela sai antes de você abrir a conversa) e o robô (o cliente pode ter contado o problema
+    // para o robô antes de ser transferido para você).
     const isGreeting = greetingMatcher(entryName());
     let lastOut = -1;
     messages.forEach((m, i) => m.dir === 'out' && !isGreeting(m.text) && (lastOut = i));
@@ -1027,7 +1054,7 @@
       send: Boolean(composer.send),
       selection: selected.length === 1,
       note,
-      ...(kwStatus ? { inbound: kwStatus.inbound } : {}),
+      ...(kwStatus ? { inbound: kwStatus.inbound, outbound: kwStatus.outbound, bot: kwStatus.bot } : {}),
     });
     if (active && list) {
       if (config.mode === 'write') await writeMode(entries, composer, selected.length > 0, composerSettled);

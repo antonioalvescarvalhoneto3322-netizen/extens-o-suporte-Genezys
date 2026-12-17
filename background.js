@@ -487,6 +487,14 @@ async function sendGreeting(target, text) {
 
 const screenFrames = new Map(); // "aba:frame" -> último status daquele frame
 
+/** Mensagens lidas na conversa aberta (respostas por palavra-chave): do frame que leu mais mensagens do cliente. */
+function pickMessages(recent) {
+  const withMsgs = recent.filter((s) => typeof s.inbound === 'number').sort((a, b) => b.inbound - a.inbound);
+  if (!withMsgs.length) return { inbound: null };
+  const { inbound, outbound = 0, bot = 0 } = withMsgs[0];
+  return { inbound, outbound, bot };
+}
+
 async function saveScreenStatus(sender, status) {
   screenFrames.set(`${sender.tab?.id}:${sender.frameId}`, { ...status, at: Date.now() });
   const recent = [...screenFrames.values()].filter((s) => Date.now() - s.at < 15_000);
@@ -499,7 +507,7 @@ async function saveScreenStatus(sender, status) {
       composer: pick('ok') ? 'ok' : pick('ambiguous') ? 'ambiguous' : 'none',
       send: recent.some((s) => s.send),
       note: recent.map((s) => s.note).find(Boolean) || '',
-      inbound: recent.some((s) => typeof s.inbound === 'number') ? Math.max(...recent.map((s) => s.inbound ?? -1)) : null,
+      ...pickMessages(recent),
     },
   });
 }

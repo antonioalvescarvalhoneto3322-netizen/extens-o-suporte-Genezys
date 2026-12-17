@@ -67,6 +67,7 @@ a resposta associada aparece **escrita na caixa de mensagem** para você conferi
 | `popup.html` / `popup.css` | Novo card "Respostas por palavra-chave" (mesmo visual). Telas antigas intactas. |
 | `replies-ui.js` | **Novo.** Lógica do painel (independente do `popup.js`). |
 | `popup.js` | Só o texto do histórico para o tipo novo "sugerida". |
+| `capture.js` | Diagnóstico: o rótulo das fotos/avatares (que trazia o nome completo do cliente em minúsculas) passa a sair como `<nome>`. |
 | `manifest.json` | Versão 1.2. |
 | `tests/` | **Novo.** Testes unitários, simulador da tela do Genesys e teste de ponta a ponta. |
 
@@ -76,7 +77,7 @@ Nenhuma dependência nova na extensão.
 
 ```
 node --test tests/lib.test.mjs   # 19 testes: regras de correspondência + regressão de renderTemplate, firstName, analyzeConversation, isFresh…
-node tests/e2e.mjs               # 31 passos: extensão real no Chromium + tela simulada do Genesys (precisa do Playwright)
+node tests/e2e.mjs               # 34 passos: extensão real no Chromium + tela simulada do Genesys (precisa do Playwright)
 ```
 
 O teste de ponta a ponta cobre: instalação (config e exemplos), modo escrever (saudação primeiro, depois a
@@ -89,12 +90,12 @@ editar, ativar/desativar, testar, excluir, ligar/desligar) e persistência ao fe
 
 ## 5. Limitações / o que conferir no Genesys de verdade
 
-- **Leitura das mensagens do cliente**: não havia captura da área de mensagens no repositório, então ela é feita
-  por detecção automática (balões acima da caixa de mensagem; pista nas classes como `inbound`/`customer`; sem
-  pista, balão à esquerda = cliente). Foi validada no simulador, **não na tela real**. No card novo aparece
-  "Conversa aberta: N mensagens do cliente lidas" — se aparecer 0 com o cliente já tendo escrito, use
-  "Capturar tela do Genesys" e envie o arquivo: basta preencher `SCREEN.message` (e, se preciso,
-  `messageIn`/`messageOut`) em `genesys.js`.
+- **Leitura das mensagens do cliente**: usa os seletores reais do Genesys, tirados das capturas de 14/12/2026
+  (`message-group-message`, `messaging-gadget-message-textbody`, classe `_outbound_` = você, `_outbound_` +
+  `_bot_` = robô; anexos e avisos do sistema ficam de fora). As mensagens do robô não contam como resposta sua,
+  então o que o cliente contou ao robô antes da transferência também é considerado. Se o Genesys mudar a tela,
+  entra a detecção automática pelos balões. O simulador dos testes reproduz essa estrutura, mas a validação final
+  é no Genesys real: o card novo mostra "Conversa aberta — mensagens lidas: N do cliente · M suas · K do robô".
 - Só funciona na **conversa aberta** (é a única cuja caixa de mensagem e mensagens estão visíveis). Ao abrir uma
   conversa, as mensagens do cliente ainda sem resposta são analisadas.
 - Palavra-chave é frase exata: "esqueci a senha" não acha "esqueci minha senha" — cadastre as duas na mesma

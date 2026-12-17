@@ -106,6 +106,8 @@ const C1 = '11111111-1111-4111-8111-111111111111';
 const C2 = '22222222-2222-4222-8222-222222222222';
 const C3 = '33333333-3333-4333-8333-333333333333';
 const C4 = '44444444-4444-4444-8444-444444444444';
+const C6 = '66666666-6666-4666-8666-666666666666';
+const C7 = '77777777-7777-4777-8777-777777777777';
 
 await step('tela: extensão vê a lista (status no popup)', async () => {
   await until(async () => (await worker.evaluate(() => chrome.storage.session.get('screen'))).screen?.list, 10000, 'screen.list');
@@ -205,14 +207,62 @@ await step('palavra-chave: painel desligado não dispara', async () => {
   await storage.set({ replies: { ...r, enabled: true } });
 });
 
-await step('palavra-chave: pista na classe do balão ("inbound") vale mais que o lado da tela', async () => {
+await step('estrutura real: anexo do cliente não dispara (nome do arquivo não é mensagem)', async () => {
+  await gadget(C1).evaluate(() => window.customerSendsFile('certificado vencido nota fiscal boleto.pdf'));
+  assert.equal(await quiet(C1), '');
+});
+
+await step('estrutura real: popup mostra quantas mensagens leu de cada lado', async () => {
+  const { screen } = await worker.evaluate(() => chrome.storage.session.get('screen'));
+  const counts = await gadget(C1).evaluate(() => ({
+    in: document.querySelectorAll('[data-automation-id="message-group-message"]:not(._outbound_1pkuq_32)').length,
+    out: document.querySelectorAll('[data-automation-id="message-group-message"]._outbound_1pkuq_32').length,
+  }));
+  assert.equal(screen.inbound, counts.in);
+  assert.equal(screen.outbound, counts.out);
+  assert.equal(screen.bot, 0);
+});
+
+await step('estrutura real: cliente conta o problema para o robô antes da transferência → resposta aparece', async () => {
   const r = (await storage.get('replies')).replies;
   r.items.push({ id: 'x-dup', keywords: ['segunda via'], text: 'Segunda via: {cliente}', enabled: true });
   await storage.set({ replies: r });
-  await sleep(500);
-  await gadget(C1).evaluate(() => window.customerSaysHinted('quero a segunda via'));
-  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta hint'), 'Segunda via: Maria');
-  await send(C1);
+  await page.evaluate(([c]) => window.addClient('Rita Alves', c), [C6]);
+  await until(() => gadget(C6)?.evaluate(() => Boolean(window.botSays)).catch(() => false), 5000, 'iframe Rita');
+  await gadget(C6).evaluate(() => {
+    window.botSays('Olá! Digite 1 para certificado, 2 para boleto');
+    window.customerSays('1. quero a segunda via do certificado');
+    window.botSays('Certo! Transferindo para um atendente.');
+  });
+  await sleep(1500);
+  await page.click(`#ember-${C6.slice(0, 8)} button`);
+  const g = await until(async () => (await editorText(C6)) || null, 10000, 'saudação Rita');
+  assert.match(g, /Rita! Meu nome é Ana/, 'saudação primeiro');
+  await send(C6);
+  assert.equal(await until(async () => (await editorText(C6)) || null, 8000, 'resposta Rita'), 'Segunda via: Rita');
+  const { screen } = await worker.evaluate(() => chrome.storage.session.get('screen'));
+  assert.equal(screen.bot, 2);
+  await send(C6);
+});
+
+await step('detecção automática de reserva (tela sem os atributos do Genesys) continua funcionando', async () => {
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-gen', keywords: ['reembolso'], text: 'Sobre o reembolso…', enabled: true });
+  await storage.set({ replies: r });
+  await page.evaluate(([c]) => window.addClient('Lia Costa', c, 'oi', '&generic=1'), [C7]);
+  await sleep(1500);
+  await page.click(`#ember-${C7.slice(0, 8)} button`);
+  await until(async () => (await editorText(C7)) || null, 10000, 'saudação Lia');
+  await send(C7);
+  await customerSays(C7, 'quero meu REEMBOLSO');
+  assert.equal(await until(async () => (await editorText(C7)) || null, 8000, 'resposta genérica'), 'Sobre o reembolso…');
+  await send(C7);
+  await gadget(C7).evaluate(() => window.systemSays('reembolso transferida'));
+  await gadget(C7).evaluate(() => window.customerSaysHinted('nota fiscal por favor'));
+  assert.equal(await until(async () => (await editorText(C7)) || null, 8000, 'pista inbound na classe'), 'Nota');
+  await send(C7);
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(1500);
 });
 
 await step('saudação pausada (botão geral) também pausa as respostas', async () => {

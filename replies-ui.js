@@ -237,8 +237,11 @@ function renderScreen(screen) {
     el.dataset.kind = '';
     el.textContent = 'Conversa aberta: aguardando para ler as mensagens.';
   } else if (screen.inbound > 0) {
+    const parts = [`${screen.inbound} do cliente`];
+    if (typeof screen.outbound === 'number') parts.push(`${screen.outbound} ${screen.outbound === 1 ? 'sua' : 'suas'}`);
+    if (screen.bot) parts.push(`${screen.bot} do robô`);
     el.dataset.kind = '';
-    el.textContent = `Conversa aberta: ${screen.inbound} ${screen.inbound === 1 ? 'mensagem do cliente lida' : 'mensagens do cliente lidas'}.`;
+    el.textContent = `Conversa aberta — mensagens lidas: ${parts.join(' · ')}.`;
   } else {
     el.dataset.kind = 'bad';
     el.textContent = 'Conversa aberta: não encontrei mensagens do cliente. Se ele já escreveu, use “Capturar tela do Genesys” abaixo e envie o arquivo para ajuste.';
