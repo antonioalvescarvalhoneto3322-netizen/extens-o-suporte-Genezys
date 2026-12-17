@@ -427,9 +427,9 @@ await step('modo automático: outro cliente novo esperando a saudação não seg
   await storage.set({ config });
 });
 
-await step('modo API: as respostas por palavra-chave continuam funcionando na tela', async () => {
+await step('configuração antiga no modo API (removido): a tela trata como “Escrever para eu enviar” e as respostas continuam', async () => {
   const { config } = await storage.get('config');
-  await storage.set({ config: { ...config, mode: 'api' } });
+  await storage.set({ config: { ...config, mode: 'api', region: 'sae1.pure.cloud', clientId: 'abc-123' } });
   const r = (await storage.get('replies')).replies;
   r.items.push({ id: 'x-api', keywords: ['cancelar pedido'], text: 'Qual o número do pedido?', enabled: true });
   await storage.set({ replies: r });
@@ -437,7 +437,9 @@ await step('modo API: as respostas por palavra-chave continuam funcionando na te
   await page.click(`#ember-${C1.slice(0, 8)} button`);
   await sleep(1500);
   await customerSays(C1, 'quero CANCELAR o pedido... digo, cancelar pedido');
-  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta modo API'), 'Qual o número do pedido?');
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta com config antiga'), 'Qual o número do pedido?');
+  await sleep(2500);
+  assert.equal(await editorText(C1), 'Qual o número do pedido?', 'não foi enviada sozinha');
   await send(C1);
   await storage.set({ config: { ...config, mode: 'auto' } });
 });
@@ -472,10 +474,44 @@ await step('popup: salvar a saudação e trocar de modo continuam funcionando', 
   await popup.click('#save');
 });
 
-await step('popup: cadastrar resposta com várias palavras-chave', async () => {
+const chips = () => popup.$$eval('#kw-keys .kw-key-text', (els) => els.map((e) => e.textContent));
+const typeKey = async (text, how = 'Enter') => {
+  await popup.fill('#kw-key-input', text);
+  if (how === 'Enter') await popup.press('#kw-key-input', 'Enter');
+  else await popup.click('#kw-key-add');
+};
+
+await step('popup: sem opção de API (botões, campos e textos removidos)', async () => {
+  assert.equal(await popup.$('input[name="mode"][value="api"]'), null);
+  for (const id of ['setup', 'region', 'client-id', 'connect', 'disconnect', 'copy', 'connect-msg', 'redirect']) {
+    assert.equal(await popup.$(`#${id}`), null, `#${id} ainda existe`);
+  }
+  assert.equal(await popup.$$eval('input[name="mode"]', (els) => els.length), 2);
+  assert.doesNotMatch(await popup.textContent('body'), /\bAPI\b|Client ID|Conectar/i);
+  assert.equal(await popup.isChecked('input[name="mode"][value="write"]'), true, 'modo salvo continua marcado');
+});
+
+await step('popup: cadastrar mensagem com uma chave', async () => {
   await popup.click('#kw summary');
   await popup.click('#kw-new');
-  await popup.fill('#kw-keywords', 'token travado, token bloqueado\nA3 não reconhece');
+  assert.equal(await popup.textContent('#kw-save'), 'Adicionar mensagem');
+  await popup.fill('#kw-text', 'Para a 2ª via do boleto, acesse o site.');
+  await typeKey('2ª via do boleto');
+  assert.deepEqual(await chips(), ['2ª via do boleto']);
+  assert.equal(await popup.inputValue('#kw-key-input'), '', 'campo limpo para a próxima chave');
+  assert.equal(await popup.textContent('#kw-key-count'), '(1)');
+  await popup.click('#kw-save');
+  const item = await until(async () => (await storage.get('replies')).replies.items.find((i) => i.text === 'Para a 2ª via do boleto, acesse o site.'), 3000, 'salvo');
+  assert.deepEqual(item.keywords, ['2ª via do boleto']);
+  assert.equal(await popup.isHidden('#kw-form'), true);
+});
+
+await step('popup: cadastrar mensagem adicionando várias chaves uma de cada vez', async () => {
+  await popup.click('#kw-new');
+  await typeKey('token travado'); // Enter
+  await typeKey('token bloqueado', 'button'); // botão Adicionar
+  await popup.fill('#kw-key-input', 'A3 não reconhece'); // digitada e não confirmada: entra ao salvar
+  assert.deepEqual(await chips(), ['token travado', 'token bloqueado']);
   await popup.fill('#kw-text', 'Vamos resolver! ');
   await popup.click('.kw-chip[data-var="{cliente}"]');
   assert.equal(await popup.inputValue('#template'), TEMPLATE, 'chip da resposta não mexe na saudação');
@@ -487,17 +523,60 @@ await step('popup: cadastrar resposta com várias palavras-chave', async () => {
   assert.equal(await popup.isHidden('#kw-form'), true);
 });
 
-await step('popup: validação (sem palavra-chave / sem resposta)', async () => {
+await step('popup: exemplo “Olá! Como posso ajudar você hoje?” com bom dia / boa tarde / olá / oi / tudo bem', async () => {
   await popup.click('#kw-new');
-  await popup.fill('#kw-keywords', ' , ');
+  await popup.fill('#kw-text', 'Olá! Como posso ajudar você hoje?');
+  await typeKey('bom dia');
+  await popup.type('#kw-key-input', 'boa tarde,'); // vírgula também confirma
+  await typeKey('olá, oi; tudo bem'); // várias de uma vez
+  assert.deepEqual(await chips(), ['bom dia', 'boa tarde', 'olá', 'oi', 'tudo bem']);
+  assert.equal(await popup.textContent('#kw-key-count'), '(5)');
+  await popup.click('#kw-save');
+  const item = await until(async () => (await storage.get('replies')).replies.items.find((i) => i.text === 'Olá! Como posso ajudar você hoje?'), 3000, 'salvo');
+  assert.deepEqual(item.keywords, ['bom dia', 'boa tarde', 'olá', 'oi', 'tudo bem']);
+  // lista mostra todas as chaves da mensagem
+  const tags = await popup.locator('.kw-item', { hasText: 'Como posso ajudar' }).locator('.kw-tag').allTextContents();
+  assert.deepEqual(tags, ['bom dia', 'boa tarde', 'olá', 'oi', 'tudo bem']);
+  // o teste do painel acha a mesma mensagem por qualquer uma das chaves
+  for (const msg of ['Bom dia!', 'boa TARDE', 'Ola', 'oi tudo certo?', 'tudo bem?']) {
+    await popup.fill('#kw-try', msg);
+    assert.match(await popup.textContent('#kw-try-result'), /Como posso ajudar você hoje/, msg);
+  }
+  await popup.fill('#kw-try', 'oitenta');
+  assert.doesNotMatch(await popup.textContent('#kw-try-result'), /Como posso ajudar/);
+  await popup.fill('#kw-try', '');
+});
+
+await step('popup: chave repetida é recusada (na mesma mensagem e em outra mensagem)', async () => {
+  await popup.click('#kw-new');
+  await popup.fill('#kw-text', 'x');
+  await typeKey('Bom Dia');
+  assert.match(await popup.textContent('#kw-key-msg'), /“Bom Dia” já dispara outra mensagem \(“Olá! Como posso ajudar/);
+  assert.deepEqual(await chips(), []);
+  assert.equal(await popup.inputValue('#kw-key-input'), 'Bom Dia', 'chave recusada fica no campo para corrigir');
+  await typeKey('estorno');
+  await typeKey('ESTORNO');
+  assert.match(await popup.textContent('#kw-key-msg'), /já está nesta mensagem/);
+  assert.deepEqual(await chips(), ['estorno']);
+  // salvar com chave inválida ainda digitada não grava
+  await popup.click('#kw-save');
+  assert.match(await popup.textContent('#kw-form-msg'), /Confira a chave digitada/);
+  assert.ok(!(await storage.get('replies')).replies.items.some((i) => i.keywords.includes('estorno')), 'não gravou');
+  await popup.click('#kw-cancel');
+});
+
+await step('popup: validação (sem chave / sem mensagem)', async () => {
+  await popup.click('#kw-new');
+  await popup.fill('#kw-key-input', ' , ');
   await popup.fill('#kw-text', 'x');
   await popup.click('#kw-save');
-  assert.match(await popup.textContent('#kw-form-msg'), /pelo menos uma palavra-chave/);
-  await popup.fill('#kw-keywords', 'abc');
+  assert.match(await popup.textContent('#kw-form-msg'), /pelo menos uma chave/);
+  await typeKey('abc');
   await popup.fill('#kw-text', '   ');
   await popup.click('#kw-save');
-  assert.match(await popup.textContent('#kw-form-msg'), /Escreva a resposta/);
+  assert.match(await popup.textContent('#kw-form-msg'), /Escreva a mensagem/);
   await popup.click('#kw-cancel');
+  assert.ok(!(await storage.get('replies')).replies.items.some((i) => i.keywords.includes('abc')), 'cancelar não grava');
 });
 
 await step('popup: pesquisar (sem acento/maiúsculas, por palavra-chave ou resposta)', async () => {
@@ -510,15 +589,94 @@ await step('popup: pesquisar (sem acento/maiúsculas, por palavra-chave ou respo
   await popup.fill('#kw-search', '');
 });
 
-await step('popup: editar', async () => {
-  const li = popup.locator('.kw-item', { hasText: 'token travado' });
-  await li.locator('.kw-edit').click();
-  assert.equal(await popup.inputValue('#kw-keywords'), 'token travado, token bloqueado, A3 não reconhece');
-  await popup.fill('#kw-keywords', 'token travado');
+await step('popup: editar uma chave sem apagar a mensagem', async () => {
+  const before = (await storage.get('replies')).replies.items.find((i) => i.keywords.includes('token travado'));
+  await popup.locator('.kw-item', { hasText: 'token travado' }).locator('.kw-edit').click();
+  assert.equal(await popup.textContent('#kw-save'), 'Salvar alterações');
+  assert.deepEqual(await chips(), ['token travado', 'token bloqueado', 'A3 não reconhece']);
+  await popup.click('#kw-keys .kw-key-text >> text=token bloqueado');
+  await popup.fill('.kw-key-edit', 'token bloqueou');
+  await popup.press('.kw-key-edit', 'Enter');
+  assert.deepEqual(await chips(), ['token travado', 'token bloqueou', 'A3 não reconhece']);
+  // editar para uma chave que já existe é recusado e continua editando
+  await popup.click('#kw-keys .kw-key-text >> text=token travado');
+  await popup.fill('.kw-key-edit', 'Token Bloqueou');
+  await popup.press('.kw-key-edit', 'Enter');
+  assert.match(await popup.textContent('#kw-key-msg'), /já está nesta mensagem/);
+  await popup.press('.kw-key-edit', 'Escape'); // desiste: volta ao que era
+  assert.deepEqual(await chips(), ['token travado', 'token bloqueou', 'A3 não reconhece']);
+  assert.equal(await popup.isVisible('#kw-form'), true, 'Esc na chave não fecha o formulário');
+  await popup.click('#kw-save');
+  const item = await until(async () => {
+    const it = (await storage.get('replies')).replies.items.find((i) => i.id === before.id);
+    return it && it.keywords.includes('token bloqueou') ? it : null;
+  }, 3000, 'editado');
+  assert.deepEqual(item.keywords, ['token travado', 'token bloqueou', 'A3 não reconhece']);
+  assert.equal(item.text, before.text, 'mensagem intacta');
+  assert.equal(item.createdAt, before.createdAt);
+});
+
+await step('popup: remover uma chave sem apagar a mensagem', async () => {
+  const before = (await storage.get('replies')).replies.items.find((i) => i.keywords.includes('token travado'));
+  await popup.locator('.kw-item', { hasText: 'token travado' }).locator('.kw-edit').click();
+  await popup.click('#kw-keys .kw-key:has-text("token bloqueou") .kw-key-remove');
+  await popup.click('#kw-keys .kw-key:has-text("A3 não reconhece") .kw-key-remove');
+  assert.deepEqual(await chips(), ['token travado']);
   await popup.fill('#kw-text', 'Texto novo');
   await popup.click('#kw-save');
   const item = await until(async () => (await storage.get('replies')).replies.items.find((i) => i.text === 'Texto novo'), 3000, 'editado');
+  assert.equal(item.id, before.id, 'mesma mensagem');
   assert.deepEqual(item.keywords, ['token travado']);
+  // a chave removida fica livre para outra mensagem
+  await popup.click('#kw-new');
+  await typeKey('A3 não reconhece');
+  assert.deepEqual(await chips(), ['A3 não reconhece']);
+  await popup.click('#kw-cancel');
+});
+
+await step('popup: registros antigos com a mesma chave em duas mensagens abrem, avisam e salvam', async () => {
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'legado', keywords: ['segunda via', 'boleto'], text: 'Registro antigo', enabled: true });
+  await storage.set({ replies: r });
+  await popup.locator('.kw-item', { hasText: 'Registro antigo' }).locator('.kw-edit').click();
+  assert.deepEqual(await chips(), ['segunda via', 'boleto']);
+  assert.match(await popup.getAttribute('#kw-keys .kw-key:has-text("segunda via")', 'class'), /clash/);
+  await popup.click('#kw-keys .kw-key-text >> text=segunda via');
+  await popup.fill('.kw-key-edit', 'Segunda Via');
+  await popup.press('.kw-key-edit', 'Enter'); // só corrigir a escrita é permitido
+  assert.deepEqual(await chips(), ['Segunda Via', 'boleto']);
+  await popup.click('#kw-save');
+  await until(async () => (await storage.get('replies')).replies.items.find((i) => i.id === 'legado')?.keywords[0] === 'Segunda Via', 3000, 'salvo');
+  const items = (await storage.get('replies')).replies.items;
+  r.items = items.filter((i) => i.id !== 'legado');
+  await storage.set({ replies: r });
+});
+
+await step('tela: cada chave da mensagem “Olá! Como posso ajudar…” dispara a mesma mensagem (uma vez por conversa)', async () => {
+  assert.equal((await storage.get('config')).config.mode, 'write');
+  await page.bringToFront();
+  const OLA = 'Olá! Como posso ajudar você hoje?';
+  const cases = [
+    ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'Carla Dias', 'BOM DIA!!'],
+    ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'Davi Melo', 'oi, tudo certo?'],
+    ['cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'Elisa Reis', 'Olá, tudo bem?'],
+  ];
+  for (const [conv, name, msg] of cases) {
+    await page.evaluate(([c, n]) => window.addClient(n, c, 'Preciso de uma informação'), [conv, name]);
+    await sleep(1500);
+    await page.click(`#ember-${conv.slice(0, 8)} button`);
+    const g = await until(async () => (await editorText(conv)) || null, 10000, `saudação ${name}`);
+    assert.match(g, new RegExp(`${name.split(' ')[0]}! Meu nome é Ana`));
+    await send(conv);
+    await customerSays(conv, msg);
+    assert.equal(await until(async () => (await editorText(conv)) || null, 8000, `resposta para “${msg}”`), OLA, msg);
+    await send(conv);
+  }
+  // outra chave da mesma mensagem na mesma conversa: não repete
+  const [last] = cases.at(-1);
+  await customerSays(last, 'boa tarde');
+  assert.equal(await quiet(last, 4000), '', 'mesma mensagem não é sugerida de novo na conversa');
+  await popup.bringToFront();
 });
 
 await step('popup: ativar/desativar', async () => {
@@ -553,19 +711,63 @@ await step('popup: ligar/desligar o recurso', async () => {
   await until(async () => (await storage.get('replies')).replies.enabled === true, 3000, 'ligado');
 });
 
-await step('diagnóstico: captura inclui o estado da extensão, sem texto de mensagem', async () => {
+function unzip(buf) {
+  const files = {};
+  let p = 0;
+  while (buf.readUInt32LE(p) === 0x04034b50) {
+    const size = buf.readUInt32LE(p + 18);
+    const nameLen = buf.readUInt16LE(p + 26);
+    const name = buf.toString('utf8', p + 30, p + 30 + nameLen);
+    files[name] = buf.subarray(p + 30 + nameLen, p + 30 + nameLen + size);
+    p += 30 + nameLen + size;
+  }
+  return files;
+}
+
+await step('diagnóstico: captura gera .zip com resumo, estrutura e mapa, sem texto de mensagem', async () => {
   await page.bringToFront();
   await page.click(`#ember-${C1.slice(0, 8)} button`);
-  await sleep(2500);
+  await until(async () => {
+    const { screen } = await worker.evaluate(() => chrome.storage.session.get('screen'));
+    return typeof screen?.inbound === 'number' && Date.now() - screen.at < 3000;
+  }, 10000, 'conversa aberta lida');
   await popup.bringToFront();
+  await popup.fill('#capture-label', 'Conversa aberta – João');
   const [download] = await Promise.all([popup.waitForEvent('download'), popup.click('#capture')]);
-  const text = fs.readFileSync(await download.path(), 'utf8');
+  assert.match(download.suggestedFilename(), /^genesys-captura-\d{12}-conversa-aberta-joao\.zip$/);
+  const zip = unzip(fs.readFileSync(await download.path()));
+  assert.deepEqual(Object.keys(zip), ['resumo.txt', 'estrutura.txt', 'mapa.png']);
+  const text = zip['estrutura.txt'].toString('utf8');
+  const resumo = zip['resumo.txt'].toString('utf8');
   assert.match(text, /----- Estado da extensão/);
   assert.match(text, /Respostas por palavra-chave: ligadas/);
   assert.match(text, /Conversa aberta: \d+ do cliente · \d+ suas · \d+ do robô · agora: /);
-  assert.match(text, /Extensão 1\.2\.2/);
-  assert.doesNotMatch(text, /esqueci a senha de novo|Estou verificando|Maria Silva/);
-  assert.match(await popup.textContent('#kw-version'), /1\.2\.2/);
+  assert.match(text, /Extensão 1\.3/);
+  assert.match(text, /momento: Conversa aberta – João/);
+  assert.match(text, /send-message-button.* @\d+,\d+ \d+x\d+/, 'posição e tamanho dos elementos');
+  assert.match(resumo, /Janela: 1100x700 px/);
+  assert.match(resumo, /----- Botões e links \(\d+\)/);
+  assert.match(resumo, /\d+\. botão +send-message-button +@\d+,\d+ \d+x\d+ +\(frame \d+\)/, 'botão de dentro do iframe com posição na aba');
+  assert.match(resumo, /\d+\. campo /);
+  assert.match(resumo, /\d+\. frame /);
+  assert.match(resumo, /----- Possíveis problemas de layout/);
+  for (const t of [text, resumo]) assert.doesNotMatch(t, /esqueci a senha de novo|Estou verificando|Maria Silva|quero cancelar o pedido/i);
+  const png = zip['mapa.png'];
+  assert.equal(png.toString('latin1', 1, 4), 'PNG');
+  assert.equal(png.readUInt32BE(16), 2200, 'mapa em resolução dobrada');
+  assert.match(await popup.textContent('#capture-msg'), /Salvo em Downloads/);
+  assert.match(await popup.textContent('#kw-version'), /1\.3/);
+});
+
+await step('diagnóstico: print real é opcional; sem a aba na frente a captura sai assim mesmo e explica', async () => {
+  await popup.check('#capture-shot');
+  await popup.fill('#capture-label', '');
+  const [download] = await Promise.all([popup.waitForEvent('download'), popup.click('#capture')]);
+  assert.match(download.suggestedFilename(), /^genesys-captura-\d{12}\.zip$/);
+  const zip = unzip(fs.readFileSync(await download.path()));
+  assert.ok(zip['resumo.txt'] && zip['mapa.png']);
+  assert.match(await popup.textContent('#capture-msg'), /Print real não incluído/);
+  await popup.uncheck('#capture-shot');
 });
 
 await step('persistência: depois de fechar e abrir o navegador, cadastros e configuração continuam', async () => {
@@ -587,6 +789,30 @@ await step('persistência: depois de fechar e abrir o navegador, cadastros e con
   assert.equal(await p.locator('.kw-item').count(), before.replies.items.length);
   await p.screenshot({ path: path.join(EXT, 'tests', 'popup.png'), fullPage: true });
   await ctx2.close();
+});
+
+await step('migração: configuração antiga do modo API vira “Escrever para eu enviar” ao iniciar, sem perder o resto', async () => {
+  const launch = () =>
+    chromium.launchPersistentContext(userDataDir, {
+      headless: true,
+      channel: 'chromium',
+      args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
+    });
+  let ctx = await launch();
+  let w = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
+  const before = await w.evaluate(() => chrome.storage.local.get(['config', 'replies']));
+  await w.evaluate((cfg) => chrome.storage.local.set({ config: cfg, signedOut: true }), { ...before.config, mode: 'api', region: 'sae1.pure.cloud', clientId: 'abc-123' });
+  await ctx.close();
+  ctx = await launch();
+  w = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
+  const after = await until(async () => {
+    const r = await w.evaluate(() => chrome.storage.local.get(['config', 'replies', 'signedOut']));
+    return r.config.mode !== 'api' ? r : null;
+  }, 5000, 'config migrada');
+  assert.deepEqual(after.config, { ...before.config, mode: 'write' });
+  assert.equal('signedOut' in after, false);
+  assert.deepEqual(after.replies, before.replies, 'respostas intactas');
+  await ctx.close();
 });
 
 const failed = results.filter((r) => !r.ok);

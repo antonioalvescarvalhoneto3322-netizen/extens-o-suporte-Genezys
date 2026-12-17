@@ -1,4 +1,65 @@
-# Versão 1.2 — Respostas por palavra-chave (branch `co-main`)
+# Versão 1.3 — Cadastro de chaves, remoção do modo API e captura de tela melhor (branch `co-main`)
+
+## O que mudou
+
+### 1. Cadastro de mensagens com várias chaves
+- No formulário, a **Mensagem** vem primeiro e as **Chaves que disparam esta mensagem** logo abaixo, como etiquetas.
+- As chaves entram **uma de cada vez**: digite e tecle **Enter** (ou vírgula, ou o botão **Adicionar**). Também dá
+  para colar várias separadas por vírgula/ponto e vírgula. Uma chave digitada e não confirmada entra ao salvar.
+- **Ver / editar / remover cada chave** sem apagar a mensagem: clique na etiqueta para editar (Enter salva, Esc
+  desiste, apagar o texto remove); o **×** remove só aquela chave. Nada é gravado até clicar em Salvar.
+- **Sem chaves repetidas**: a mesma chave duas vezes na mensagem é recusada (“… já está nesta mensagem”), e uma chave
+  que já dispara **outra** mensagem também (“… já dispara outra mensagem (“…”). Remova de lá para usar aqui.”). A
+  comparação ignora maiúsculas e acentos. A chave recusada continua no campo para corrigir.
+- Cadastros antigos são mantidos como estão. Se um registro antigo tiver a mesma chave em duas mensagens, ela aparece
+  com contorno tracejado e uma explicação; dá para salvar normalmente e corrigir a escrita dela.
+- Regras de identificação, prioridade, “uma vez por conversa” e confirmação antes de enviar: **sem mudança**.
+
+### 2. Modo “Pela API” removido
+- Saíram do popup: a opção “Pela API”, o bloco de configuração (região, Client ID, endereço de retorno, Copiar,
+  Conectar/Desconectar) e os textos/avisos ligados a ela.
+- Saiu do código: login OAuth, WebSocket de notificações, envio pela API, alarme de verificação, `analyzeConversation`,
+  `isFresh`, lista de regiões. Permissões `identity` e `alarms` retiradas do `manifest.json`.
+- **Migração automática** ao atualizar: quem estava no modo API passa para “Escrever para eu enviar”; `region` e
+  `clientId` são apagados; dados de login guardados são limpos. Mensagem, nome, pausa, atraso, histórico e respostas
+  ficam intactos. Até a migração rodar, a tela já trata a configuração antiga como “Escrever para eu enviar”.
+- O ícone continua mostrando ON/OFF.
+
+### 3. Captura de tela para análise
+“Capturar tela do Genesys” agora salva **um .zip** com:
+- `resumo.txt` — frames (partes da tela) com posição; **regiões** (cabeçalho, menus, listas, barras, blocos do
+  Genesys), **campos**, **botões**, **opções**, **itens de menu/abas**, todos **numerados com posição e tamanho**;
+  **áreas com rolagem** (quanto do conteúdo está escondido, ex.: “mostra 493px de 3542px”); e **possíveis problemas de
+  layout** (texto cortado, elementos sobrepostos, fora da borda, muito pequenos); estado da extensão.
+- `estrutura.txt` — a árvore completa de todos os frames, como antes, agora com `@x,y LxA` em cada elemento visível,
+  `(fora da área visível)` nos demais e `{ROLA}` nas áreas com rolagem.
+- `mapa.png` — desenho da tela em caixas coloridas por tipo, com os mesmos números do resumo, em resolução dobrada.
+  Não contém nenhum texto da tela.
+- `tela.png` — **opcional** (caixa “Incluir também o print real”, desmarcada por padrão): print real da parte visível.
+  Contém nomes e mensagens de clientes; só funciona aberto pelo ícone da extensão com a aba do Genesys na frente.
+- Campo **“Momento da tela”** (opcional): entra no nome do arquivo e no cabeçalho, para guardar capturas de estados
+  diferentes (ex.: `genesys-captura-202612172235-menu-de-transferencia-aberto.zip`).
+- Continua sem o texto das conversas nos .txt (nomes, números, e-mails e IDs trocados por marcadores).
+
+## Testes (v1.3)
+- Unitários (`node --test tests/*.test.mjs`): 21/21 — inclui migração da configuração antiga e uma mensagem com 5 chaves.
+- Ponta a ponta (`node tests/e2e.mjs`, extensão real no Chromium + tela simulada do Genesys): 48/48 — inclui popup sem
+  API, configuração antiga no modo API funcionando como “Escrever”, mensagem com 1 chave, várias chaves uma a uma,
+  o exemplo “Olá! Como posso ajudar você hoje?” (bom dia / boa tarde / olá / oi / tudo bem), chave repetida
+  recusada, editar e remover chave sem apagar a mensagem, registros antigos, migração ao iniciar, cada chave disparando a mesma mensagem
+  na tela, captura em .zip, print opcional, persistência após reiniciar o navegador, e toda a regressão anterior.
+
+## Limitações (v1.3)
+- A captura mostra a **parte visível** da janela no mapa/print; o que está fora (rolagem) aparece no resumo e na
+  estrutura com o tamanho total, mas não é desenhado. Rolar a tela sozinha para fotografar tudo mexeria na conversa
+  do atendente, por isso não foi feito.
+- A verificação de problemas de layout é automática e simples: pode apontar falso alarme.
+- O print real depende da permissão de “aba ativa” do Chrome: só sai quando a captura é feita pelo ícone da
+  extensão com o Genesys na frente.
+
+---
+
+# Versão 1.2 — Respostas por palavra-chave (histórico)
 
 ## 1. Análise: funcionalidades que já existiam (todas preservadas)
 
@@ -7,7 +68,7 @@
 | 1 | **Ligar / pausar** tudo | `popup` (chave no topo) → `config.enabled` | Pausada, nada é escrito nem enviado. Ao ligar grava `enabledAt` (só clientes novos dali em diante). |
 | 2 | **Modo "Escrever para eu enviar"** (preenchimento para confirmação manual) | `genesys.js` → `writeMode` | Ao abrir a conversa de um cliente novo, escreve a saudação na caixa de mensagem (`insertAndCheck`) e você envia. |
 | 3 | **Modo "Enviar sozinho"** (envio automático pela tela) | `genesys.js` → `autoMode` / `greet` | Cliente novo cai → abre a conversa, escreve, clica Enviar, volta para a conversa onde você estava. Espera você parar de digitar; não mexe em rascunho seu; até 3 tentativas. |
-| 4 | **Modo "Pela API"** (envio automático por trás) | `background.js` | Login OAuth (implicit grant) com região + Client ID, WebSocket de notificações, `analyzeConversation`, envio pela API do Genesys, renovação de token, reconexão, aviso por notificação. |
+| 4 | **Modo "Pela API"** (envio automático por trás) — *removido na 1.3* | `background.js` | Login OAuth (implicit grant) com região + Client ID, WebSocket de notificações, `analyzeConversation`, envio pela API do Genesys, renovação de token, reconexão, aviso por notificação. |
 | 5 | **Modelo da mensagem** com `{saudacao}`, `{cliente}`, `{agente}` | `lib-core.js` → `renderTemplate` | Bom dia/Boa tarde/Boa noite pelo horário; some o nome se não houver; prévia e avisos no popup. |
 | 6 | **Seu nome** (para `{agente}` nos modos pela tela) e **atraso em segundos** | popup → `config.agentName`, `config.delaySec` | |
 | 7 | **Nunca duas vezes na mesma conversa** | `h:<id da conversa>` no `storage.local` | Compartilhado entre os modos; limpo depois de 3 dias. |

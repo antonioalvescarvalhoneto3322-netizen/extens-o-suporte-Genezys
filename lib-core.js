@@ -1,42 +1,34 @@
 // Lógica pura (sem APIs do Chrome), escrita como script comum para rodar também dentro da página do Genesys.
 // O service worker, o popup e os testes usam a versão em módulo (lib.js), que reexporta isto.
 (() => {
-  const REGIONS = [
-    { domain: 'sae1.pure.cloud', label: 'América do Sul (São Paulo)' },
-    { domain: 'mypurecloud.com', label: 'EUA Leste (Virgínia)' },
-    { domain: 'usw2.pure.cloud', label: 'EUA Oeste (Oregon)' },
-    { domain: 'cac1.pure.cloud', label: 'Canadá' },
-    { domain: 'mypurecloud.ie', label: 'Europa (Irlanda)' },
-    { domain: 'mypurecloud.de', label: 'Europa (Frankfurt)' },
-    { domain: 'euw2.pure.cloud', label: 'Europa (Londres)' },
-    { domain: 'euc2.pure.cloud', label: 'Europa (Zurique)' },
-    { domain: 'mec1.pure.cloud', label: 'Oriente Médio (Emirados)' },
-    { domain: 'aps1.pure.cloud', label: 'Ásia (Mumbai)' },
-    { domain: 'apne2.pure.cloud', label: 'Ásia (Seul)' },
-    { domain: 'apne3.pure.cloud', label: 'Ásia (Osaka)' },
-    { domain: 'mypurecloud.jp', label: 'Ásia (Tóquio)' },
-    { domain: 'mypurecloud.com.au', label: 'Austrália (Sydney)' },
-  ];
-
   const DEFAULT_TEMPLATE =
     '{saudacao}, {cliente}! Meu nome é {agente} e vou cuidar do seu atendimento. Como posso te ajudar?';
 
   /**
-   * mode: 'write' = escreve na caixa e você envia · 'auto' = envia sozinho pela tela · 'api' = envia pela API (Client ID)
-   * agentName: seu nome para {agente} nos modos pela tela (no modo API vem do Genesys)
+   * mode: 'write' = escreve na caixa e você envia · 'auto' = envia sozinho pela tela
+   * agentName: seu nome para {agente}
    */
   const DEFAULT_CONFIG = {
     enabled: true,
     mode: 'write',
-    region: '',
-    clientId: '',
     template: DEFAULT_TEMPLATE,
     delaySec: 1,
     agentName: '',
   };
 
-  /** Só cumprimenta conversas conectadas há no máximo este tempo (evita mandar "bom dia" no meio de um atendimento). */
-  const FRESH_WINDOW_MS = 5 * 60 * 1000;
+  const MODES = ['write', 'auto'];
+  const REMOVED_KEYS = ['region', 'clientId']; // do antigo modo "Pela API", que foi removido
+
+  /**
+   * Configuração salva -> configuração em uso, sem perder nada do que você ajustou. Quem estava no modo "Pela API"
+   * (removido) passa para "Escrever para eu enviar".
+   */
+  function normalizeConfig(stored) {
+    const cfg = { ...DEFAULT_CONFIG, ...(stored && typeof stored === 'object' ? stored : {}) };
+    if (!MODES.includes(cfg.mode)) cfg.mode = DEFAULT_CONFIG.mode;
+    for (const k of REMOVED_KEYS) delete cfg[k];
+    return cfg;
+  }
 
   const KNOWN_VARIABLES = ['saudacao', 'saudação', 'cliente', 'agente'];
 
@@ -111,77 +103,6 @@
   function unknownVariables(template) {
     const found = String(template ?? '').match(/\{[^{}\n]*\}/g) || [];
     return [...new Set(found)].filter((v) => !KNOWN_VARIABLES.includes(lc(v.slice(1, -1).trim())));
-  }
-
-  const MEDIA_KEYS = ['calls', 'callbacks', 'chats', 'cobrowsesessions', 'emails', 'messages', 'screenshares', 'socialExpressions', 'videos'];
-  const PENDING_STATES = new Set(['alerting', 'offering', 'contacting', 'dialing']);
-
-  function findCustomerName(conv) {
-    for (const p of conv?.participants || []) {
-      if (lc(p.purpose) !== 'customer') continue;
-      for (const candidate of [p.name, p.aniName]) {
-        const name = firstName(candidate);
-        if (name) return name;
-      }
-    }
-    return '';
-  }
-
-  /**
-   * Analisa uma conversa (evento do tópico v2.users.{id}.conversations ou GET /api/v2/conversations/{id}).
-   * Retorna:
-   *   { action: 'ignore' }   nada a fazer (não é comigo, é voz/e-mail, já desconectou...)
-   *   { action: 'pending' }  está tocando para mim (ainda não aceitei)
-   *   { action: 'fetch' }    o evento veio sem detalhes de mídia; buscar a conversa completa
-   *   { action: 'greet', conversationId, communicationId, kind: 'message'|'chat', connectedTime, outbound, customerName }
-   */
-  function analyzeConversation(conv, myUserId) {
-    if (!conv || !conv.id || !Array.isArray(conv.participants) || !myUserId) return { action: 'ignore' };
-
-    const mine = conv.participants.filter(
-      (p) =>
-        lc(p.purpose) === 'agent' &&
-        (p.userId ?? p.user?.id) === myUserId &&
-        !p.monitoredParticipantId &&
-        !p.coachedParticipantId,
-    );
-    if (mine.length === 0) return { action: 'ignore' };
-
-    let sawMedia = false;
-    let pending = false;
-    // O participante mais recente vem por último (ex.: conversa que voltou para mim numa transferência).
-    for (const p of [...mine].reverse()) {
-      if (MEDIA_KEYS.some((k) => Array.isArray(p[k]))) sawMedia = true;
-      for (const [kind, key] of [['message', 'messages'], ['chat', 'chats']]) {
-        const list = Array.isArray(p[key]) ? p[key] : [];
-        const comm = [...list].reverse().find((c) => lc(c?.state) === 'connected' && c.id);
-        if (comm) {
-          return {
-            action: 'greet',
-            conversationId: conv.id,
-            communicationId: comm.id,
-            kind,
-            connectedTime: comm.connectedTime || p.connectedTime || null,
-            outbound: lc(comm.direction) === 'outbound',
-            customerName: findCustomerName(conv),
-          };
-        }
-        if (list.some((c) => PENDING_STATES.has(lc(c?.state)))) pending = true;
-      }
-    }
-    if (pending) return { action: 'pending' };
-    return { action: sawMedia ? 'ignore' : 'fetch' };
-  }
-
-  /**
-   * A conversa acabou de ser conectada? `now` e `notBefore` já devem estar no relógio do servidor.
-   * notBefore = momento em que a extensão foi ligada (não cumprimenta atendimentos que já estavam em andamento).
-   */
-  function isFresh(connectedTime, { now = Date.now(), notBefore = 0, windowMs = FRESH_WINDOW_MS } = {}) {
-    const t = Date.parse(connectedTime ?? '');
-    if (Number.isNaN(t)) return false;
-    if (t < notBefore - 5000) return false;
-    return now - t <= windowMs;
   }
 
   // ------------------------------------------------------------ respostas por palavra-chave
@@ -323,6 +244,7 @@
     REPLIES_KEY,
     DEFAULT_REPLIES,
     MAX_REPLY_LEN,
+    MAX_KEYWORDS,
     normalizeText,
     normalizeKeyword,
     parseKeywords,
@@ -330,18 +252,14 @@
     normalizeRepliesStore,
     matchReplies,
     findReply,
-    REGIONS,
     DEFAULT_TEMPLATE,
     DEFAULT_CONFIG,
-    FRESH_WINDOW_MS,
+    normalizeConfig,
     KNOWN_VARIABLES,
     greetingFor,
     firstName,
     renderTemplate,
     usesAgentName,
     unknownVariables,
-    findCustomerName,
-    analyzeConversation,
-    isFresh,
   };
 })();

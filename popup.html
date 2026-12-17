@@ -33,11 +33,6 @@
         <span><b>Enviar sozinho</b>
           <small>Quando um cliente novo cai, a extensão abre a conversa, envia e volta para onde você estava. Ela espera você parar de digitar.</small></span>
       </label>
-      <label class="mode">
-        <input type="radio" name="mode" value="api">
-        <span><b>Pela API</b>
-          <small>Envia por trás, sem mexer na tela. Precisa de um Client ID do administrador do Genesys.</small></span>
-      </label>
     </div>
     <p id="screen-status" class="screen-status small" hidden></p>
   </section>
@@ -86,16 +81,22 @@
       </div>
 
       <form id="kw-form" class="kw-form" hidden>
-        <label class="label" for="kw-keywords">Palavras-chave <span class="muted">(separe por vírgula ou uma por linha)</span></label>
-        <textarea id="kw-keywords" rows="2" maxlength="2000" spellcheck="false" placeholder="ex.: esqueci a senha, perdi a senha"></textarea>
-        <label class="label" for="kw-text">Resposta</label>
-        <textarea id="kw-text" rows="3" maxlength="1000" spellcheck="true" placeholder="ex.: Entendi! Qual é o modelo do seu certificado digital?"></textarea>
+        <label class="label" for="kw-text">Mensagem</label>
+        <textarea id="kw-text" rows="3" maxlength="1000" spellcheck="true" placeholder="ex.: Olá! Como posso ajudar você hoje?"></textarea>
         <div class="chips">
           <span class="muted">Inserir:</span>
           <button type="button" class="kw-chip" data-var="{cliente}" title="Primeiro nome do cliente. Se o nome não aparecer, ele some da frase">{cliente}</button>
           <button type="button" class="kw-chip" data-var="{saudacao}" title="Vira Bom dia, Boa tarde ou Boa noite conforme o horário">{saudacao}</button>
           <button type="button" class="kw-chip" data-var="{agente}" title="Seu nome">{agente}</button>
         </div>
+        <label class="label" for="kw-key-input">Chaves que disparam esta mensagem <span id="kw-key-count" class="muted"></span></label>
+        <ul id="kw-keys" class="kw-keys" aria-label="Chaves desta mensagem"></ul>
+        <div class="kw-key-add">
+          <input id="kw-key-input" type="text" maxlength="80" autocomplete="off" spellcheck="false" placeholder="Digite uma chave e tecle Enter">
+          <button type="button" id="kw-key-add" class="ghost">Adicionar</button>
+        </div>
+        <p class="small muted kw-key-help">Uma chave por vez (pode colar várias separadas por vírgula). Clique numa chave para editar; × remove.</p>
+        <p id="kw-key-msg" class="small kw-key-msg" hidden></p>
         <p id="kw-form-msg" class="warning" hidden></p>
         <div class="row">
           <label class="kw-active"><input type="checkbox" id="kw-item-enabled" checked> Ativa</label>
@@ -115,32 +116,6 @@
     </div>
   </details>
 
-  <details id="setup" class="card">
-    <summary>Conexão com o Genesys (modo API)</summary>
-    <div class="setup-body">
-      <label class="label" for="region">Região — o endereço que você usa para abrir o Genesys</label>
-      <select id="region">
-        <option value="">Selecione…</option>
-      </select>
-
-      <label class="label" for="client-id">Client ID (fornecido pelo administrador do Genesys)</label>
-      <input id="client-id" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d">
-
-      <label class="label">URL de redirecionamento — o administrador cadastra esta URL no cliente OAuth</label>
-      <div class="copy">
-        <code id="redirect"></code>
-        <button type="button" id="copy" class="ghost">Copiar</button>
-      </div>
-
-      <div class="row">
-        <span id="account" class="muted small"></span>
-        <button type="button" id="disconnect" class="ghost" hidden>Desconectar</button>
-        <button type="button" id="connect" class="primary">Conectar</button>
-      </div>
-      <p id="connect-msg" class="small" hidden></p>
-    </div>
-  </details>
-
   <section class="card">
     <h2>Últimas saudações</h2>
     <ul id="log" class="log"></ul>
@@ -148,7 +123,10 @@
 
   <section class="card">
     <h2>Diagnóstico da tela</h2>
-    <p class="small muted capture-help">Com um atendimento aberto no Genesys, clique abaixo. Será salvo na pasta Downloads um arquivo com a estrutura da tela (botões, caixa de mensagem, lista de atendimentos). O texto das conversas não entra no arquivo.</p>
+    <p class="small muted capture-help">Com o Genesys aberto na tela que você quer mostrar, clique abaixo. Será salvo na pasta Downloads um arquivo .zip com: <b>resumo</b> (regiões, botões, campos e menus numerados, com posição e tamanho, áreas com rolagem e possíveis problemas de layout), <b>estrutura</b> completa da tela e <b>mapa</b> (desenho da tela em caixas, sem textos). O texto das conversas não entra.</p>
+    <label class="label-small" for="capture-label">Momento da tela <span class="muted">(opcional, entra no nome do arquivo)</span></label>
+    <input id="capture-label" type="text" maxlength="60" autocomplete="off" placeholder="ex.: conversa aberta, menu de transferência aberto">
+    <label class="capture-shot"><input type="checkbox" id="capture-shot"> Incluir também o print real da tela <span class="muted">(mostra nomes e mensagens dos clientes; a aba do Genesys precisa estar na frente)</span></label>
     <div class="row">
       <span id="capture-msg" class="small muted"></span>
       <button type="button" id="capture" class="ghost">Capturar tela do Genesys</button>

@@ -25,7 +25,7 @@
   const INSTANCE = Math.random().toString(36).slice(2);
   globalThis.__saudacaoTela = INSTANCE; // uma nova injeção (ex.: extensão atualizada) desliga a anterior
 
-  const { DEFAULT_CONFIG, renderTemplate, firstName, usesAgentName, REPLIES_KEY, normalizeRepliesStore, normalizeText, matchReplies } =
+  const { DEFAULT_CONFIG, normalizeConfig, renderTemplate, firstName, usesAgentName, REPLIES_KEY, normalizeRepliesStore, normalizeText, matchReplies } =
     globalThis.SaudacaoLib;
 
   // ------------------------------------------------------------ como reconhecer a tela
@@ -457,7 +457,7 @@
 
   async function loadConfig() {
     const r = await chrome.storage.local.get(['config', 'enabledAt']);
-    config = { ...DEFAULT_CONFIG, ...(r.config || {}) };
+    config = normalizeConfig(r.config);
     enabledAt = r.enabledAt || 0;
   }
 
@@ -495,7 +495,7 @@
     }
   }
 
-  // Conversas já cumprimentadas ficam salvas pelo ID (o mesmo registro do modo API): nunca duas vezes na mesma.
+  // Conversas já cumprimentadas ficam salvas pelo ID: nunca duas vezes na mesma.
   const convKey = (id) => `h:${id}`;
 
   async function convHandled(id) {
@@ -938,7 +938,7 @@
   const rememberGreeting = (text) => text && greetingsWritten.add(normalizeText(text));
   const entryName = () => lastEntries.find((e) => e.key === sel.key)?.name || openConversationName(lastDocs);
 
-  /** Mensagem sua que é a saudação? (escrita pela extensão, ou igual ao modelo em qualquer horário — ex.: modo API) */
+  /** Mensagem sua que é a saudação? (escrita pela extensão, ou igual ao modelo em qualquer horário) */
   function greetingMatcher(customerName) {
     const known = [...greetingsWritten];
     const name = firstName(customerName);
@@ -957,7 +957,7 @@
 
   /** A saudação tem prioridade sobre a resposta por palavra-chave (as duas usam a caixa de mensagem). */
   function greetingFirst(now) {
-    if (!config.enabled || config.mode === 'api') return false;
+    if (!config.enabled) return false;
     if (config.mode === 'write') {
       return Boolean(sel.key) && isNew(sel.key) && !handled.has(sel.key) && now - sel.since < KW_GREETING_FIRST_MS;
     }
@@ -1059,7 +1059,7 @@
     if (!list) listSince = 0;
     else if (!listSince) listSince = now;
 
-    const active = config.enabled && config.mode !== 'api';
+    const active = config.enabled;
     trackCards(entries, now, active, Boolean(list));
 
     const selected = entries.filter((e) => isSelected(e.card));

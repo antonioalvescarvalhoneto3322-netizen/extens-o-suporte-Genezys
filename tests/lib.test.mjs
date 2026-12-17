@@ -3,11 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_CONFIG,
-  analyzeConversation,
   findReply,
   firstName,
-  isFresh,
   makeReply,
+  normalizeConfig,
+  MAX_KEYWORDS,
   matchReplies,
   normalizeRepliesStore,
   normalizeText,
@@ -23,7 +23,7 @@ const store = (items, enabled = true) => ({ enabled, items: items.map((r) => mak
 // ------------------------------------------------------------ regressão: saudação (funções antigas)
 
 test('saudação: config padrão continua igual', () => {
-  assert.deepEqual(Object.keys(DEFAULT_CONFIG).sort(), ['agentName', 'clientId', 'delaySec', 'enabled', 'mode', 'region', 'template']);
+  assert.deepEqual(Object.keys(DEFAULT_CONFIG).sort(), ['agentName', 'delaySec', 'enabled', 'mode', 'template']);
   assert.equal(DEFAULT_CONFIG.mode, 'write');
   assert.equal(DEFAULT_CONFIG.enabled, true);
 });
@@ -55,28 +55,24 @@ test('saudação: renderTemplate', () => {
   assert.deepEqual(unknownVariables('{nome} {cliente}'), ['{nome}']);
 });
 
-test('saudação: analyzeConversation / isFresh', () => {
-  const me = 'u1';
-  const conv = {
-    id: 'c1',
-    participants: [
-      { purpose: 'customer', name: 'maria souza' },
-      { purpose: 'agent', userId: me, messages: [{ id: 'm1', state: 'connected', connectedTime: '2026-01-01T10:00:00Z', direction: 'inbound' }] },
-    ],
-  };
-  const r = analyzeConversation(conv, me);
-  assert.equal(r.action, 'greet');
-  assert.equal(r.kind, 'message');
-  assert.equal(r.customerName, 'Maria');
-  assert.equal(r.outbound, false);
-  assert.equal(analyzeConversation(conv, 'outro').action, 'ignore');
-  const ringing = { id: 'c2', participants: [{ purpose: 'agent', userId: me, chats: [{ state: 'alerting' }] }] };
-  assert.equal(analyzeConversation(ringing, me).action, 'pending');
-  assert.equal(analyzeConversation({ id: 'c3', participants: [{ purpose: 'agent', userId: me }] }, me).action, 'fetch');
-  const now = Date.parse('2026-01-01T10:02:00Z');
-  assert.equal(isFresh('2026-01-01T10:00:00Z', { now }), true);
-  assert.equal(isFresh('2026-01-01T09:00:00Z', { now }), false);
-  assert.equal(isFresh('2026-01-01T10:00:00Z', { now, notBefore: now }), false);
+test('config: normalizeConfig migra o antigo modo API sem perder o resto', () => {
+  const old = { enabled: false, mode: 'api', region: 'sae1.pure.cloud', clientId: 'abc', template: 'Oi {nome}', delaySec: 3, agentName: 'Ana' };
+  const cfg = normalizeConfig(old);
+  assert.equal(cfg.mode, 'write');
+  assert.equal('region' in cfg, false);
+  assert.equal('clientId' in cfg, false);
+  assert.equal(cfg.enabled, false);
+  assert.equal(cfg.template, 'Oi {nome}');
+  assert.equal(cfg.delaySec, 3);
+  assert.equal(cfg.agentName, 'Ana');
+  assert.equal(normalizeConfig({ mode: 'auto' }).mode, 'auto');
+  assert.deepEqual(normalizeConfig(undefined), { ...DEFAULT_CONFIG });
+  assert.deepEqual(normalizeConfig('lixo'), { ...DEFAULT_CONFIG });
+  assert.equal(old.mode, 'api', 'não altera o objeto original');
+});
+
+test('chaves: limite por mensagem exportado', () => {
+  assert.equal(MAX_KEYWORDS, 30);
 });
 
 // ------------------------------------------------------------ respostas por palavra-chave
@@ -217,4 +213,13 @@ test('normalizeRepliesStore: padrão, formato estranho e ids repetidos', () => {
   assert.notEqual(weird.items[0].id, weird.items[1].id);
   assert.equal(weird.items[1].enabled, false);
   assert.equal(normalizeRepliesStore({ enabled: false, items: [] }).enabled, false);
+});
+
+test('chaves: uma mensagem com várias chaves dispara por qualquer uma delas', () => {
+  const s = store([{ id: 'ola', keywords: ['bom dia', 'boa tarde', 'olá', 'oi', 'tudo bem'], text: 'Olá! Como posso ajudar você hoje?' }]);
+  for (const msg of ['Bom dia!', 'boa TARDE pessoal', 'Ola', 'oi, preciso de ajuda', 'Tudo bem?']) {
+    assert.equal(findReply(msg, s)?.reply.text, 'Olá! Como posso ajudar você hoje?', msg);
+  }
+  assert.equal(findReply('oitenta reais', s), null, 'não confunde oi com oitenta');
+  assert.equal(findReply('boa noite', s), null);
 });

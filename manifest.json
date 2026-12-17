@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Saudação automática para Genesys Cloud",
   "short_name": "Saudação Genesys",
-  "version": "1.2.2",
+  "version": "1.3",
   "description": "Envia sua mensagem de saudação automaticamente assim que um cliente (WhatsApp, mensagens ou chat) é conectado a você no Genesys Cloud.",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlMplSDnPsmZ2033NpNicfF2j58Za/dFBxYuLAo38oHO0Xs/AiWaFoRBlmz5khgrpREZWyjVCFMdkYiwwib6Dzbvj+oXdkakIdT1zahmojUGu7ACP5rAKm5HlEjsvPsT1DSbL9IhCZKuQBjJzDP4Bniq6ZPO0J7e4MkdS7h8eDXoKwCSENfmWHIz4r/JqB8RMEn+odDH8aOrfzknTsYA0RHGzeWlGQUsmsdT01we1gTkApSCGMNdeE3nhevkRAZ8OERPwLbnPOI10KARk8aUj//xy5jtmuwaZrp9Hp7Xze9zlCVIg1dW+XfB0V7xaywwr+NyddKoS4wd2zYYDCNgSFQIDAQAB",
@@ -43,7 +43,7 @@
       "run_at": "document_idle"
     }
   ],
-  "permissions": ["storage", "identity", "alarms", "notifications", "scripting", "activeTab"],
+  "permissions": ["storage", "notifications", "scripting", "activeTab"],
   "host_permissions": [
     "https://*.pure.cloud/*",
     "https://*.mypurecloud.com/*",

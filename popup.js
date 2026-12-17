@@ -1,27 +1,14 @@
-import { DEFAULT_CONFIG, REGIONS, firstName, renderTemplate, unknownVariables, usesAgentName } from './lib.js';
-import { captureTab, findGenesysTab } from './capture.js';
+import { DEFAULT_CONFIG, normalizeConfig, renderTemplate, unknownVariables, usesAgentName } from './lib.js';
+import { captureTab, drawMap, findGenesysTab, makeZip, screenshotTab } from './capture.js';
 
 const $ = (id) => document.getElementById(id);
 
 let config = { ...DEFAULT_CONFIG };
-let auth = null;
-let status = null;
 let screen = null;
-
-const API_STATUS = {
-  listening: (d) => ['ok', `Ativa — esperando clientes${d ? ` · ${d}` : ''}`],
-  paused: () => ['off', 'Pausada — nenhuma mensagem será enviada'],
-  connecting: (d) => ['wait', d || 'Conectando…'],
-  needs_auth: (d) => ['bad', d || 'Desconectada — clique em Conectar'],
-  not_configured: () => ['bad', 'Configure a conexão com o Genesys abaixo'],
-  error: (d) => ['bad', d || 'Erro'],
-};
-
-const isScreenMode = () => config.mode !== 'api';
 
 async function saveConfig(patch) {
   const { config: current } = await chrome.storage.local.get('config');
-  config = { ...DEFAULT_CONFIG, ...(current || {}), ...patch };
+  config = { ...normalizeConfig(current), ...patch };
   await chrome.storage.local.set({ config });
 }
 
@@ -29,10 +16,7 @@ async function saveConfig(patch) {
 
 function renderMode() {
   for (const radio of document.querySelectorAll('input[name="mode"]')) radio.checked = radio.value === config.mode;
-  $('setup').hidden = config.mode !== 'api';
-  $('agent-row').hidden = config.mode === 'api';
   $('delay-row').hidden = config.mode === 'write';
-  if (config.mode === 'api') $('setup').open = !auth || !config.region || !config.clientId;
 }
 
 function renderStatus() {
@@ -40,21 +24,15 @@ function renderStatus() {
   let text;
   if (!config.enabled) [kind, text] = ['off', 'Pausada — nada será escrito nem enviado'];
   else if (config.mode === 'write') [kind, text] = ['ok', 'Ativa — escreve a saudação quando você abre um cliente novo'];
-  else if (config.mode === 'auto') [kind, text] = ['ok', 'Ativa — envia sozinha para cada cliente novo'];
-  else [kind, text] = (API_STATUS[status?.state] || (() => ['wait', 'Carregando…']))(status?.detail);
+  else [kind, text] = ['ok', 'Ativa — envia sozinha para cada cliente novo'];
   $('status').dataset.kind = kind;
   $('status-text').textContent = text;
-
-  $('account').textContent = auth ? `Conectado como ${auth.userName || 'você'}` : '';
-  $('disconnect').hidden = !auth;
-  $('connect').textContent = auth ? 'Reconectar' : 'Conectar';
   renderScreenStatus();
 }
 
 function renderScreenStatus() {
   const el = $('screen-status');
-  el.hidden = !isScreenMode();
-  if (el.hidden) return;
+  el.hidden = false;
   if (!screen || Date.now() - screen.at > 15_000) {
     el.dataset.kind = 'bad';
     el.textContent = 'Não estou vendo a tela do Genesys. Abra o Genesys (ou recarregue a aba dele com F5) e deixe-a aberta.';
@@ -75,8 +53,7 @@ function renderScreenStatus() {
 // ------------------------------------------------------------ mensagem
 
 function agentNameForPreview() {
-  if (isScreenMode()) return $('agent-name').value.trim() || '(seu nome)';
-  return (auth && (firstName(auth.userName) || auth.userName)) || '(seu nome)';
+  return $('agent-name').value.trim() || '(seu nome)';
 }
 
 function renderPreview() {
@@ -94,7 +71,7 @@ function renderPreview() {
   if (unknown.length) {
     warnings.push(`Variável desconhecida: ${unknown.join(', ')}. Ela sai do jeito que está escrita. Use {saudacao}, {cliente} ou {agente}.`);
   }
-  if (isScreenMode() && usesAgentName(template) && !$('agent-name').value.trim()) {
+  if (usesAgentName(template) && !$('agent-name').value.trim()) {
     warnings.push('Preencha "Seu nome" para usar {agente}. Sem ele, o modo "Enviar sozinho" não envia.');
   }
   $('warning').textContent = warnings.join(' ');
@@ -136,51 +113,6 @@ function insertVariable(variable) {
   onEdit();
 }
 
-// ------------------------------------------------------------ conexão (modo API)
-
-function showConnectMsg(text, kind = '') {
-  const el = $('connect-msg');
-  el.textContent = text;
-  el.dataset.kind = kind;
-  el.hidden = !text;
-}
-
-async function onConnect() {
-  const region = $('region').value;
-  const clientId = $('client-id').value.trim();
-  if (!region) return showConnectMsg('Escolha a região.', 'bad');
-  if (!clientId) return showConnectMsg('Informe o Client ID.', 'bad');
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientId)) {
-    return showConnectMsg('O Client ID tem o formato 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d. Confira o que foi colado.', 'bad');
-  }
-  $('connect').disabled = true;
-  showConnectMsg('Abrindo o login do Genesys…');
-  try {
-    const res = await chrome.runtime.sendMessage({ type: 'connect', region, clientId });
-    if (res?.ok) showConnectMsg(`Pronto! Conectado como ${res.userName || 'você'}.`);
-    else showConnectMsg(res?.error || 'Não foi possível conectar.', 'bad');
-  } catch (e) {
-    showConnectMsg(e.message, 'bad');
-  } finally {
-    $('connect').disabled = false;
-  }
-}
-
-async function onDisconnect() {
-  await chrome.runtime.sendMessage({ type: 'disconnect' });
-  showConnectMsg('Desconectado. As saudações não serão enviadas até você conectar de novo.');
-}
-
-async function onCopy() {
-  try {
-    await navigator.clipboard.writeText($('redirect').textContent);
-    $('copy').textContent = 'Copiado!';
-  } catch {
-    $('copy').textContent = 'Selecione e copie';
-  }
-  setTimeout(() => ($('copy').textContent = 'Copiar'), 1500);
-}
-
 // ------------------------------------------------------------ diagnóstico da tela
 
 function showCaptureMsg(text, kind = '') {
@@ -188,21 +120,45 @@ function showCaptureMsg(text, kind = '') {
   $('capture-msg').dataset.kind = kind;
 }
 
+/** Texto livre → pedaço de nome de arquivo ("Menu de transferência aberto" → "menu-de-transferencia-aberto"). */
+const slug = (s) =>
+  s
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+
 async function onCapture() {
   $('capture').disabled = true;
   showCaptureMsg('Capturando…');
   try {
     const tab = await findGenesysTab();
     if (!tab) return showCaptureMsg('Abra o Genesys numa aba e tente de novo.', 'bad');
-    const { text, frames } = await captureTab(tab);
+    const label = $('capture-label').value.trim();
+    const { text, resumo, frames, items, top } = await captureTab(tab, { label });
+    const files = [
+      { name: 'resumo.txt', data: resumo },
+      { name: 'estrutura.txt', data: text },
+      { name: 'mapa.png', data: await drawMap(items, top) },
+    ];
+    let shotNote = '';
+    if ($('capture-shot').checked) {
+      try {
+        files.push({ name: 'tela.png', data: await screenshotTab(tab) });
+      } catch (e) {
+        shotNote = ` Print real não incluído: ${e.message} (abra pelo ícone da extensão com o Genesys na frente).`;
+      }
+    }
     const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
-    link.download = `genesys-estrutura-${stamp}.txt`;
+    link.href = URL.createObjectURL(await makeZip(files));
+    link.download = `genesys-captura-${stamp}${label && slug(label) ? `-${slug(label)}` : ''}.zip`;
     document.body.append(link);
     link.click();
     link.remove();
-    showCaptureMsg(`Salvo em Downloads (${frames} ${frames === 1 ? 'parte' : 'partes'} da tela).`, 'ok');
+    showCaptureMsg(`Salvo em Downloads (${frames} ${frames === 1 ? 'parte' : 'partes'} da tela, ${items.length} elementos numerados).${shotNote}`, shotNote ? 'bad' : 'ok');
   } catch (e) {
     showCaptureMsg(`Não deu para capturar: ${e.message}`, 'bad');
   } finally {
@@ -258,29 +214,17 @@ function renderLog(log = []) {
 // ------------------------------------------------------------ início
 
 async function init() {
-  for (const r of REGIONS) {
-    const opt = document.createElement('option');
-    opt.value = r.domain;
-    opt.textContent = `apps.${r.domain} — ${r.label}`;
-    $('region').append(opt);
-  }
-  $('redirect').textContent = chrome.identity.getRedirectURL();
-
   const [{ config: stored, log = [] }, session] = await Promise.all([
     chrome.storage.local.get(['config', 'log']),
-    chrome.storage.session.get(['auth', 'status', 'screen']),
+    chrome.storage.session.get(['screen']),
   ]);
-  config = { ...DEFAULT_CONFIG, ...(stored || {}) };
-  auth = session.auth || null;
-  status = session.status || null;
+  config = normalizeConfig(stored);
   screen = session.screen || null;
 
   $('enabled').checked = Boolean(config.enabled);
   $('template').value = config.template;
   $('delay').value = String(config.delaySec);
   $('agent-name').value = config.agentName || '';
-  $('region').value = config.region;
-  $('client-id').value = config.clientId;
 
   renderMode();
   renderStatus();
@@ -293,9 +237,6 @@ async function init() {
   $('agent-name').addEventListener('input', onEdit);
   $('save').addEventListener('click', onSave);
   document.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('click', () => insertVariable(chip.dataset.var)));
-  $('connect').addEventListener('click', onConnect);
-  $('disconnect').addEventListener('click', onDisconnect);
-  $('copy').addEventListener('click', onCopy);
   $('capture').addEventListener('click', onCapture);
   $('enabled').addEventListener('change', async (e) => {
     if (e.target.checked) await chrome.storage.local.set({ enabledAt: Date.now() });
@@ -322,17 +263,14 @@ async function init() {
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'session') {
-      if (changes.auth) auth = changes.auth.newValue || null;
-      if (changes.status) status = changes.status.newValue || null;
       if (changes.screen) screen = changes.screen.newValue || null;
       renderStatus();
-      if (changes.auth) renderPreview();
     }
     if (area === 'local') {
       if (changes.log) renderLog(changes.log.newValue || []);
       if (changes.config) {
         const dirty = isDirty();
-        config = { ...DEFAULT_CONFIG, ...(changes.config.newValue || {}) };
+        config = normalizeConfig(changes.config.newValue);
         $('enabled').checked = Boolean(config.enabled);
         if (!dirty) {
           $('template').value = config.template;

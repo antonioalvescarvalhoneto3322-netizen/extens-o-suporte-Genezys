@@ -1,6 +1,6 @@
 // Painel "Respostas por palavra-chave" do popup. Independente do popup.js (que cuida da saudação):
 // lê e grava só a chave REPLIES_KEY do chrome.storage.local.
-import { REPLIES_KEY, findReply, makeReply, normalizeKeyword, normalizeRepliesStore, normalizeText, parseKeywords, renderTemplate } from './lib.js';
+import { MAX_KEYWORDS, REPLIES_KEY, findReply, makeReply, normalizeKeyword, normalizeRepliesStore, normalizeText, parseKeywords, renderTemplate } from './lib.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -145,51 +145,197 @@ function showFormMsg(text) {
   $('kw-form-msg').hidden = !text;
 }
 
+// Chaves da mensagem que está sendo editada (só são gravadas ao Salvar).
+let formKeys = [];
+let editingKey = -1; // posição da chave sendo editada no próprio chip (-1 = nenhuma)
+
+function showKeyMsg(text, kind = 'bad') {
+  $('kw-key-msg').textContent = text;
+  $('kw-key-msg').dataset.kind = kind;
+  $('kw-key-msg').hidden = !text;
+}
+
+/** Mensagem (outra que não a que está sendo editada) que já usa esta chave. */
+function ownerOf(norm) {
+  return store.items.find((i) => i.id !== editingId && i.keywords.some((k) => normalizeKeyword(k) === norm)) || null;
+}
+
+const preview = (text, n = 40) => (text.length > n ? `${text.slice(0, n)}…` : text);
+
+/**
+ * Confere uma chave antes de entrar na lista. `skip`: posição dela mesma (ao editar).
+ * Devolve a chave limpa ou null (e mostra o motivo).
+ */
+function checkKey(raw, skip = -1) {
+  const [kw] = parseKeywords(raw);
+  if (!kw) {
+    showKeyMsg('Escreva letras ou números na chave.');
+    return null;
+  }
+  const norm = normalizeKeyword(kw);
+  if (formKeys.some((k, i) => i !== skip && normalizeKeyword(k) === norm)) {
+    showKeyMsg(`“${kw}” já está nesta mensagem.`);
+    return null;
+  }
+  const owner = ownerOf(norm);
+  const unchanged = skip >= 0 && normalizeKeyword(formKeys[skip]) === norm; // chave antiga repetida, só corrigindo a escrita
+  if (owner && !unchanged) {
+    showKeyMsg(`“${kw}” já dispara outra mensagem (“${preview(owner.text)}”). Remova de lá para usar aqui.`);
+    return null;
+  }
+  return kw;
+}
+
+/** Adiciona o que está digitado (uma chave, ou várias separadas por vírgula/ponto e vírgula). */
+function addTypedKeys() {
+  const input = $('kw-key-input');
+  const parts = input.value.split(/[,;\n]+/).map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return true;
+  const rejected = [];
+  let lastMsg = '';
+  for (const part of parts) {
+    if (formKeys.length >= MAX_KEYWORDS) {
+      showKeyMsg(`Limite de ${MAX_KEYWORDS} chaves por mensagem.`);
+      rejected.push(part);
+      continue;
+    }
+    const kw = checkKey(part);
+    if (kw) formKeys.push(kw);
+    else {
+      rejected.push(part);
+      lastMsg = $('kw-key-msg').textContent;
+    }
+  }
+  input.value = rejected.join(', ');
+  if (!rejected.length) showKeyMsg('');
+  else if (lastMsg) showKeyMsg(lastMsg);
+  renderKeys();
+  input.focus();
+  return !rejected.length;
+}
+
+function renderKeys() {
+  const list = $('kw-keys');
+  $('kw-key-count').textContent = formKeys.length ? `(${formKeys.length})` : '';
+  list.replaceChildren(
+    ...formKeys.map((kw, i) => {
+      const li = document.createElement('li');
+      li.className = 'kw-key';
+      const norm = normalizeKeyword(kw);
+      const clash = ownerOf(norm); // registro antigo com a mesma chave em outra mensagem
+      if (clash) {
+        li.classList.add('clash');
+        li.title = `Também está em “${preview(clash.text)}” — vale a que estiver mais acima na lista`;
+      }
+      if (editingKey === i) {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.maxLength = 80;
+        input.value = kw;
+        input.className = 'kw-key-edit';
+        input.setAttribute('aria-label', `Editar a chave ${kw}`);
+        const finish = (save) => {
+          if (editingKey !== i) return;
+          if (save) {
+            const value = input.value.trim();
+            if (!value) formKeys.splice(i, 1); // apagou o texto = remove a chave
+            else {
+              const ok = checkKey(value, i);
+              if (!ok) return input.focus();
+              formKeys[i] = ok;
+            }
+          }
+          editingKey = -1;
+          showKeyMsg('');
+          renderKeys();
+          $('kw-key-input').focus();
+        };
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            finish(true);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            finish(false);
+          }
+        });
+        input.addEventListener('blur', () => finish(true));
+        li.append(input);
+        setTimeout(() => input.focus(), 0);
+        return li;
+      }
+      const label = document.createElement('button');
+      label.type = 'button';
+      label.className = 'kw-key-text';
+      label.textContent = kw;
+      label.title = clash ? li.title : 'Clique para editar';
+      label.addEventListener('click', () => {
+        editingKey = i;
+        renderKeys();
+      });
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'kw-key-remove';
+      remove.textContent = '×';
+      remove.setAttribute('aria-label', `Remover a chave ${kw}`);
+      remove.addEventListener('click', () => {
+        formKeys.splice(i, 1);
+        editingKey = -1;
+        showKeyMsg('');
+        renderKeys();
+        $('kw-key-input').focus();
+      });
+      li.append(label, remove);
+      return li;
+    }),
+  );
+}
+
 function openForm(id) {
   const item = id ? store.items.find((i) => i.id === id) : null;
   editingId = item ? item.id : '';
-  $('kw-keywords').value = item ? item.keywords.join(', ') : '';
+  formKeys = item ? [...item.keywords] : [];
+  editingKey = -1;
+  $('kw-key-input').value = '';
   $('kw-text').value = item ? item.text : '';
   $('kw-item-enabled').checked = item ? item.enabled : true;
-  $('kw-save').textContent = item ? 'Salvar alterações' : 'Adicionar';
+  $('kw-save').textContent = item ? 'Salvar alterações' : 'Adicionar mensagem';
   showFormMsg('');
+  showKeyMsg('');
+  renderKeys();
   $('kw-form').hidden = false;
   render();
-  $('kw-keywords').focus();
+  (item ? $('kw-key-input') : $('kw-text')).focus();
 }
 
 function closeForm() {
   editingId = null;
+  formKeys = [];
+  editingKey = -1;
   $('kw-form').hidden = true;
   showFormMsg('');
+  showKeyMsg('');
   render();
 }
 
 function onSubmit(e) {
   e.preventDefault();
-  const keywords = parseKeywords($('kw-keywords').value);
+  if (editingKey !== -1) return; // terminando de editar uma chave
+  // Chave digitada mas não confirmada com Enter: entra também.
+  if (!addTypedKeys()) return showFormMsg('Confira a chave digitada antes de salvar.');
+  const keywords = parseKeywords(formKeys);
   const text = $('kw-text').value.trim();
-  if (!keywords.length) return showFormMsg('Escreva pelo menos uma palavra-chave.');
-  if (!text) return showFormMsg('Escreva a resposta.');
-
-  // Aviso (não bloqueia): palavra-chave que já existe em outra resposta.
-  const mine = new Set(keywords.map(normalizeKeyword));
-  const clash = store.items
-    .filter((i) => i.id !== editingId)
-    .flatMap((i) => i.keywords.filter((k) => mine.has(normalizeKeyword(k))));
+  if (!text) return showFormMsg('Escreva a mensagem.');
+  if (!keywords.length) return showFormMsg('Adicione pelo menos uma chave.');
   const enabled = $('kw-item-enabled').checked;
   const id = editingId;
   update((s) => {
     const it = id ? s.items.find((i) => i.id === id) : null;
     if (it) Object.assign(it, { keywords, text, enabled, updatedAt: Date.now() });
     else s.items.push(makeReply({ keywords, text, enabled }));
-  }).then(() => {
-    closeForm();
-    if (clash.length) {
-      $('kw-try-result').dataset.kind = '';
-      $('kw-try-result').textContent = `Atenção: “${clash[0]}” também está em outra resposta. Vale a que estiver mais acima na lista.`;
-    }
-  });
+  }).then(closeForm);
 }
 
 function insertVariable(variable) {
@@ -264,6 +410,15 @@ async function init() {
   $('kw-new').addEventListener('click', () => openForm(null));
   $('kw-cancel').addEventListener('click', closeForm);
   $('kw-form').addEventListener('submit', onSubmit);
+  $('kw-key-add').addEventListener('click', addTypedKeys);
+  $('kw-key-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || (e.key === ',' && $('kw-key-input').value.trim())) {
+      e.preventDefault();
+      e.stopPropagation();
+      addTypedKeys();
+    }
+  });
+  $('kw-key-input').addEventListener('paste', () => setTimeout(() => /[,;\n]/.test($('kw-key-input').value) && addTypedKeys(), 0));
   $('kw-form').addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
