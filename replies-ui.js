@@ -251,6 +251,7 @@ function renderScreen(screen) {
 // ------------------------------------------------------------ início
 
 async function init() {
+  $('kw-version').textContent = `(versão ${chrome.runtime.getManifest().version})`;
   const local = await chrome.storage.local.get([REPLIES_KEY, 'config']);
   const { screen } = await chrome.storage.session.get('screen');
   store = normalizeRepliesStore(local[REPLIES_KEY]);

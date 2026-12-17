@@ -122,6 +122,47 @@ export async function findGenesysTab() {
   return all.find(isGenesys) || null;
 }
 
+/**
+ * Estado da própria extensão (sem textos de mensagens nem nomes): o que ela está vendo na tela e o que fez por último.
+ * Ajuda a entender por que algo não aconteceu.
+ */
+async function extensionState() {
+  try {
+    const [{ config = {}, replies, log = [] }, { screen = null }] = await Promise.all([
+      chrome.storage.local.get(['config', 'replies', 'log']),
+      chrome.storage.session.get('screen'),
+    ]);
+    const all = await chrome.storage.local.get(null);
+    const items = replies?.items || [];
+    const lines = [
+      '',
+      '----- Estado da extensão',
+      `Ligada: ${config.enabled !== false ? 'sim' : 'não'} · modo: ${config.mode || '?'} · "Seu nome" preenchido: ${config.agentName ? 'sim' : 'não'}`,
+      `Respostas por palavra-chave: ${replies?.enabled === false ? 'DESLIGADAS' : 'ligadas'} · ${items.filter((i) => i.enabled !== false).length} ativas de ${items.length} · sugestões já feitas (conversa+resposta): ${Object.keys(all).filter((k) => k.startsWith('k:')).length}`,
+    ];
+    if (!screen) lines.push('Tela: nenhum aviso do Genesys (a aba está aberta? foi recarregada depois de atualizar a extensão?)');
+    else {
+      const age = Math.round((Date.now() - screen.at) / 1000);
+      lines.push(
+        `Tela (há ${age}s): lista ${screen.list ? `ok, ${screen.cards} conversas` : 'não encontrada'} · caixa de mensagem: ${screen.composer} · botão Enviar: ${screen.send ? 'sim' : 'não'}${screen.note ? ` · ${screen.note}` : ''}`,
+        typeof screen.inbound === 'number'
+          ? `Conversa aberta: ${screen.inbound} do cliente · ${screen.outbound ?? '?'} suas · ${screen.bot ?? 0} do robô · agora: ${screen.kwNote || '(sem aviso)'}`
+          : 'Conversa aberta: mensagens não lidas (caixa de mensagem não encontrada, ou a conversa ainda abrindo)',
+      );
+    }
+    lines.push(
+      'Últimas ações (sem texto): ' +
+        (log
+          .slice(0, 8)
+          .map((e) => `${new Date(e.at).toLocaleTimeString('pt-BR')} ${e.ok ? e.action || 'ok' : 'falhou'}${e.keyword ? ` “${e.keyword}”` : ''}${e.error ? ` (${e.error})` : ''}`)
+          .join(' | ') || 'nenhuma'),
+    );
+    return lines;
+  } catch (e) {
+    return ['', `----- Estado da extensão: não consegui ler (${e.message})`];
+  }
+}
+
 /** Captura todos os frames da aba e devolve o texto do relatório. */
 export async function captureTab(tab) {
   const results = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: captureFrame });
@@ -132,6 +173,7 @@ export async function captureTab(tab) {
     `Frames capturados: ${frames.length}`,
     'Não contém o texto das conversas. Nomes, números, e-mails e IDs foram trocados por <nome>, <número>, <email> e <id>.',
     'Legenda: {EDITÁVEL} campo de texto · {BOTÃO} botão · {FOCO} elemento com o cursor · {oculto} não visível na tela',
+    ...(await extensionState()),
   ];
   const body = frames.map(({ frameId, result }) =>
     [

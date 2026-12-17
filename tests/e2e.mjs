@@ -296,6 +296,40 @@ await step('popup explica por que a resposta ainda não apareceu (caixa ocupada)
   await send(C1);
 });
 
+await step('caso real 2: "Instalar" / "Esqueci a senha do meu BIRD id" / "Obg" depois do lembrete automático', async () => {
+  const MODELO = 'Qual seria modelo do seu certificado? A1(Arquivo .pfx), A3 (Token ou SmartCard) ou BirdId(App no celular)?';
+  const OBG = '✨ Por nada! Sempre que precisar, estamos à disposição para te ajudar. 💚😊';
+  const C9 = '99999999-9999-4999-8999-999999999999';
+  const items = [
+    ['esqueci', MODELO], ['certificado', MODELO], ['instalar', MODELO], ['obg', OBG], ['obrigado', OBG], ['obrigada', OBG],
+  ].map(([k, t], i) => ({ id: 'real2-' + i, keywords: [k], text: t, enabled: true }));
+  const r = (await storage.get('replies')).replies;
+  await storage.set({ replies: { ...r, items } }); // só as respostas do seu cadastro real
+  await page.evaluate(([c]) => window.addClient('Antônio Alves', c, 'Oi'), [C9]);
+  await sleep(1500);
+  await page.click(`#ember-${C9.slice(0, 8)} button`);
+  await until(async () => (await editorText(C9)) || null, 10000, 'saudação');
+  await send(C9);
+  await customerSays(C9, 'LEMBRETE AUTOMÁTICO PARA USUÁRIO: Ei, você ainda está por aí? Nos envie uma mensagem para não deixar nosso atendimento encerrar por inatividade.');
+  await sleep(1500);
+  await gadget(C9).click('.ProseMirror');
+  await page.keyboard.type('ll');
+  await send(C9);
+  await customerSays(C9, 'Oi');
+  await sleep(1500);
+  await gadget(C9).click('.ProseMirror');
+  await page.keyboard.type('ok');
+  await send(C9);
+  await customerSays(C9, 'Instalar');
+  await customerSays(C9, 'Esqueci a senha do meu BIRD id');
+  await customerSays(C9, 'Obg');
+  assert.equal(await until(async () => (await editorText(C9)) || null, 8000, 'resposta caso real 2'), MODELO);
+  await send(C9);
+  await storage.set({ replies: r });
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(1500);
+});
+
 await step('saudação pausada (botão geral) também pausa as respostas', async () => {
   const { config } = await storage.get('config');
   await storage.set({ config: { ...config, enabled: false } });
@@ -517,6 +551,21 @@ await step('popup: ligar/desligar o recurso', async () => {
   await until(async () => (await storage.get('replies')).replies.enabled === false, 3000, 'desligado');
   await popup.click('#kw .kw-head .switch');
   await until(async () => (await storage.get('replies')).replies.enabled === true, 3000, 'ligado');
+});
+
+await step('diagnóstico: captura inclui o estado da extensão, sem texto de mensagem', async () => {
+  await page.bringToFront();
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(2500);
+  await popup.bringToFront();
+  const [download] = await Promise.all([popup.waitForEvent('download'), popup.click('#capture')]);
+  const text = fs.readFileSync(await download.path(), 'utf8');
+  assert.match(text, /----- Estado da extensão/);
+  assert.match(text, /Respostas por palavra-chave: ligadas/);
+  assert.match(text, /Conversa aberta: \d+ do cliente · \d+ suas · \d+ do robô · agora: /);
+  assert.match(text, /Extensão 1\.2\.2/);
+  assert.doesNotMatch(text, /esqueci a senha de novo|Estou verificando|Maria Silva/);
+  assert.match(await popup.textContent('#kw-version'), /1\.2\.2/);
 });
 
 await step('persistência: depois de fechar e abrir o navegador, cadastros e configuração continuam', async () => {
