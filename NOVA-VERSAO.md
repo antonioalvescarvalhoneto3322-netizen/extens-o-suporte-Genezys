@@ -41,14 +41,18 @@ a resposta associada aparece **escrita na caixa de mensagem** para você conferi
 - **Sem disparos repetidos**: cada resposta é sugerida no máximo uma vez por conversa (`k:<conversa>:<resposta>`,
   limpo junto com os `h:` depois de 3 dias); cada mensagem do cliente é analisada uma vez; mensagens que
   chegaram com o recurso desligado não são respondidas depois.
+- Resposta **cadastrada ou alterada depois** que o cliente escreveu também vale para as mensagens dele que ainda
+  não foram respondidas (só as respostas novas/alteradas são conferidas de novo).
+- O card mostra **por que** a resposta ainda não apareceu (ex.: "esperando a caixa de mensagem ficar vazia",
+  "já foi sugerida nesta conversa", "nenhuma palavra-chave ativa nas mensagens do cliente").
 - Só olha o **turno atual do cliente** (mensagens dele depois da sua última resposta; a saudação não conta como
   resposta). Avisos do sistema centralizados são ignorados.
 
 ### Convivência com o que já existia
-- **A saudação tem prioridade**: no modo "Escrever", a resposta espera a saudação ser escrita e enviada; no modo
-  "Enviar sozinho", espera não haver cliente novo aguardando a saudação.
+- **A saudação tem prioridade**: a resposta espera a saudação do cliente da conversa aberta ser escrita (modo
+  "Escrever") ou enviada (modo "Enviar sozinho"). Outros clientes novos na lista não seguram a resposta.
 - **Nunca escreve por cima** de nada: se a caixa tem texto (seu ou a saudação), a resposta espera ela ficar vazia
-  (até 3 minutos) e só entra depois de 1,5 s sem você digitar.
+  (até 10 minutos) e só entra depois de 1,5 s sem você digitar.
 - A chave geral "pausar" também pausa as respostas. Funciona em qualquer um dos três modos (no modo API a
   saudação sai pela API e a resposta continua sendo preparada na tela).
 - **Única mudança de comportamento em código antigo** (necessária): no modo "Enviar sozinho", uma resposta
@@ -77,7 +81,7 @@ Nenhuma dependência nova na extensão.
 
 ```
 node --test tests/lib.test.mjs   # 19 testes: regras de correspondência + regressão de renderTemplate, firstName, analyzeConversation, isFresh…
-node tests/e2e.mjs               # 34 passos: extensão real no Chromium + tela simulada do Genesys (precisa do Playwright)
+node tests/e2e.mjs               # 37 passos: extensão real no Chromium + tela simulada do Genesys (precisa do Playwright)
 ```
 
 O teste de ponta a ponta cobre: instalação (config e exemplos), modo escrever (saudação primeiro, depois a

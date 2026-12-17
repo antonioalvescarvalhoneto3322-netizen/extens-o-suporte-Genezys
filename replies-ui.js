@@ -241,7 +241,7 @@ function renderScreen(screen) {
     if (typeof screen.outbound === 'number') parts.push(`${screen.outbound} ${screen.outbound === 1 ? 'sua' : 'suas'}`);
     if (screen.bot) parts.push(`${screen.bot} do robô`);
     el.dataset.kind = '';
-    el.textContent = `Conversa aberta — mensagens lidas: ${parts.join(' · ')}.`;
+    el.textContent = `Conversa aberta — mensagens lidas: ${parts.join(' · ')}.${screen.kwNote ? ` Agora: ${screen.kwNote}.` : ''}`;
   } else {
     el.dataset.kind = 'bad';
     el.textContent = 'Conversa aberta: não encontrei mensagens do cliente. Se ele já escreveu, use “Capturar tela do Genesys” abaixo e envie o arquivo para ajuste.';

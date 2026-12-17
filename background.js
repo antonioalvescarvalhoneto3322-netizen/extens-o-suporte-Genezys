@@ -491,8 +491,8 @@ const screenFrames = new Map(); // "aba:frame" -> último status daquele frame
 function pickMessages(recent) {
   const withMsgs = recent.filter((s) => typeof s.inbound === 'number').sort((a, b) => b.inbound - a.inbound);
   if (!withMsgs.length) return { inbound: null };
-  const { inbound, outbound = 0, bot = 0 } = withMsgs[0];
-  return { inbound, outbound, bot };
+  const { inbound, outbound = 0, bot = 0, kwNote = '' } = withMsgs[0];
+  return { inbound, outbound, bot, kwNote };
 }
 
 async function saveScreenStatus(sender, status) {

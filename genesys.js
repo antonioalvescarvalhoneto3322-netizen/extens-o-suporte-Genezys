@@ -786,7 +786,7 @@
 
   const KW_IDLE_MS = 1500; // só escreve depois de você ficar esse tempo sem digitar/clicar
   const KW_GREETING_FIRST_MS = 8000; // cliente novo aberto agora: dá esse tempo para a saudação ser escrita primeiro
-  const KW_PENDING_MS = 3 * 60_000; // resposta que não pôde ser escrita nesse tempo (caixa ocupada) é descartada
+  const KW_PENDING_MS = 10 * 60_000; // resposta que não pôde ser escrita nesse tempo (caixa ocupada) é descartada
   const KW_MAX_LEAVES = 400; // textos mais próximos da caixa de mensagem que são analisados
 
   let replies = { enabled: false, items: [] }; // até carregar do armazenamento
@@ -961,7 +961,9 @@
     if (config.mode === 'write') {
       return Boolean(sel.key) && isNew(sel.key) && !handled.has(sel.key) && now - sel.since < KW_GREETING_FIRST_MS;
     }
-    return lastEntries.some((e) => isNew(e.key) && !handled.has(e.key)); // auto: cliente novo esperando a saudação
+    // auto: só se a conversa ABERTA é de um cliente novo esperando a saudação (outros clientes novos não seguram a
+    // resposta: a sugestão não confirmada não trava o envio automático deles).
+    return Boolean(sel.key) && isNew(sel.key) && !handled.has(sel.key);
   }
 
   async function keywordStep(composer, composerSettled, tickStart) {
@@ -971,11 +973,11 @@
     const conv = composer.convId || sel.key;
     if (!conv || (sel.since && now - sel.since < OPEN_WAIT_MS)) return; // conversa ainda abrindo
     const on = config.enabled && replies.enabled;
-    // Desligado: só anota o que já está na conversa, para não responder depois a mensagens que chegaram desligado.
 
     const messages = readTranscript(composer.el);
     const count = (dir) => messages.filter((m) => m.dir === dir).length;
-    if (on) kwStatus = { inbound: count('in'), outbound: count('out'), bot: count('bot') };
+    if (on) kwStatus = { inbound: count('in'), outbound: count('out'), bot: count('bot'), note: '' };
+    const setNote = (note) => kwStatus && (kwStatus.note = note);
 
     // Turno atual do cliente: as mensagens dele depois da última mensagem sua. Não contam como resposta: a saudação
     // (no modo automático ela sai antes de você abrir a conversa) e o robô (o cliente pode ter contado o problema
@@ -983,33 +985,52 @@
     const isGreeting = greetingMatcher(entryName());
     let lastOut = -1;
     messages.forEach((m, i) => m.dir === 'out' && !isGreeting(m.text) && (lastOut = i));
-    const turn = messages.slice(lastOut + 1).filter((m) => m.dir === 'in');
+    const turn = messages.slice(lastOut + 1).filter((m) => m.dir === 'in' && normalizeText(m.text));
 
     let state = kwConvs.get(conv);
-    if (!state) kwConvs.set(conv, (state = { seen: new Set(), used: null }));
+    if (!state) kwConvs.set(conv, (state = { seen: new Set(), used: null, snap: new Map() }));
+    // Respostas novas ou alteradas (palavras-chave, texto, ativada) desde a última olhada nesta conversa: valem também
+    // para as mensagens do cliente que já tinham sido analisadas (ex.: você cadastrou a resposta depois que ele escreveu).
+    const sigOf = (r) => JSON.stringify([r.keywords, r.text, r.enabled]);
+    const changed = replies.items.filter((r) => state.snap.get(r.id) !== sigOf(r));
+    state.snap = new Map(replies.items.map((r) => [r.id, sigOf(r)]));
     const fresh = turn.filter((m) => !state.seen.has(normalizeText(m.text)));
+    const seenTurn = turn.filter((m) => state.seen.has(normalizeText(m.text)));
     for (const m of messages) if (m.dir === 'in') state.seen.add(normalizeText(m.text));
-    if (!on) return void kwPending.delete(conv);
+    if (!on) return void kwPending.delete(conv); // desligado: só anota, para não responder depois ao que chegou desligado
 
-    if (fresh.length) {
-      const used = await usedReplies(conv, state);
-      const pendingId = kwPending.get(conv)?.replyId;
-      const skipIds = new Set([...used, ...(pendingId ? [pendingId] : [])]);
-      const best = fresh
-        .flatMap((m) => matchReplies(m.text, replies, { skipIds }))
-        .sort((a, b) => b.weight - a.weight || a.order - b.order)[0];
-      if (best && !pendingId) kwPending.set(conv, { replyId: best.reply.id, keyword: best.keyword, at: now });
+    const queued = kwPending.get(conv);
+    if (queued && now - queued.at > KW_PENDING_MS) kwPending.delete(conv); // velha demais: descarta
+
+    const used = await usedReplies(conv, state);
+    if ((fresh.length || (seenTurn.length && changed.length)) && !kwPending.has(conv)) {
+      const onlyChanged = { ...replies, items: changed };
+      const position = new Map(replies.items.map((r, i) => [r.id, i]));
+      const best = [
+        ...fresh.flatMap((m) => matchReplies(m.text, replies, { skipIds: used })),
+        ...seenTurn.flatMap((m) => matchReplies(m.text, onlyChanged, { skipIds: used })),
+      ].sort((x, y) => y.weight - x.weight || position.get(x.reply.id) - position.get(y.reply.id))[0];
+      if (best) kwPending.set(conv, { replyId: best.reply.id, keyword: best.keyword, at: now });
     }
 
     const pending = kwPending.get(conv);
-    if (!pending) return;
-    if (now - pending.at > KW_PENDING_MS) return void kwPending.delete(conv);
-    if (greetingFirst(now) || now - lastUserActivity < KW_IDLE_MS) return;
-    if (composerText(composer.el).trim()) return; // tem texto na caixa (seu ou a saudação): espera ficar vazia
+    if (!pending) {
+      if (!turn.length) return setNote('o cliente ainda não escreveu depois da sua última resposta');
+      const hit = turn.flatMap((m) => matchReplies(m.text, replies)).sort((x, y) => y.weight - x.weight || x.order - y.order)[0];
+      return setNote(
+        hit && used.has(hit.reply.id)
+          ? `a resposta de “${hit.keyword}” já foi sugerida nesta conversa`
+          : 'nenhuma palavra-chave ativa nas mensagens do cliente desde a sua última resposta',
+      );
+    }
+    const ready = `resposta de “${pending.keyword}” pronta`;
+    if (greetingFirst(now)) return setNote(`${ready}, esperando a saudação deste cliente`);
+    if (composerText(composer.el).trim()) return setNote(`${ready}, esperando a caixa de mensagem ficar vazia`);
+    if (now - lastUserActivity < KW_IDLE_MS) return setNote(`${ready}, esperando você parar de digitar`);
 
     kwPending.delete(conv);
     const reply = replies.items.find((r) => r.id === pending.replyId && r.enabled !== false);
-    if (!reply || (await usedReplies(conv, state)).has(reply.id)) return; // desativada/apagada nesse meio-tempo
+    if (!reply || used.has(reply.id)) return; // desativada/apagada nesse meio-tempo
     await markReplyUsed(conv, state, reply.id); // marca antes: nunca duas vezes na mesma conversa
 
     const customer = firstName(entryName());
@@ -1017,6 +1038,7 @@
     if (!text) return;
     const ok = await insertAndCheck(composer.el, text);
     if (ok) ownSuggestions.set(composer.el, text);
+    setNote(ok ? `resposta de “${pending.keyword}” escrita na caixa de mensagem` : 'não consegui escrever a resposta na caixa de mensagem');
     log(
       ok
         ? { mode: 'keyword', ok, action: 'sugerida', customer, keyword: pending.keyword, text }
@@ -1054,7 +1076,7 @@
       send: Boolean(composer.send),
       selection: selected.length === 1,
       note,
-      ...(kwStatus ? { inbound: kwStatus.inbound, outbound: kwStatus.outbound, bot: kwStatus.bot } : {}),
+      ...(kwStatus ? { inbound: kwStatus.inbound, outbound: kwStatus.outbound, bot: kwStatus.bot, kwNote: kwStatus.note } : {}),
     });
     if (active && list) {
       if (config.mode === 'write') await writeMode(entries, composer, selected.length > 0, composerSettled);

@@ -93,6 +93,7 @@ const gadget = (conv) => page.frames().find((f) => f.url().includes(`conv=${conv
 const editorText = (conv) => gadget(conv).evaluate(() => window.editorText());
 const send = async (conv) => {
   await sleep(1000); // uma pessoa leva pelo menos isso para ler e confirmar (insertAndCheck confere o texto em 400 ms)
+  if (!(await editorText(conv))) return;
   await gadget(conv).click('[data-automation-id="send-message-button"]');
   await until(async () => (await editorText(conv)) === '', 3000, 'caixa vazia depois de enviar');
 };
@@ -265,6 +266,36 @@ await step('detecção automática de reserva (tela sem os atributos do Genesys)
   await sleep(1500);
 });
 
+await step('caso real: resposta cadastrada DEPOIS que o cliente escreveu também aparece', async () => {
+  await customerSays(C1, 'Olá boa tarde');
+  await customerSays(C1, 'Tentei com a chave q me passaram, e também da erro');
+  assert.equal(await quiet(C1, 3000), '', 'ainda não há palavra-chave para isso');
+  let { screen } = await worker.evaluate(() => chrome.storage.session.get('screen'));
+  assert.match(screen.kwNote, /nenhuma palavra-chave ativa/);
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-chave', keywords: ['Chave'], text: 'Qual seria o modelo do seu certificado?', enabled: true });
+  await storage.set({ replies: r });
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta depois do cadastro'), 'Qual seria o modelo do seu certificado?');
+  ({ screen } = await worker.evaluate(() => chrome.storage.session.get('screen')));
+  await send(C1);
+  await sleep(2500);
+  ({ screen } = await worker.evaluate(() => chrome.storage.session.get('screen')));
+  assert.match(screen.kwNote, /cliente ainda não escreveu depois da sua última resposta/);
+});
+
+await step('popup explica por que a resposta ainda não apareceu (caixa ocupada)', async () => {
+  await gadget(C1).click('.ProseMirror');
+  await page.keyboard.type('rascunho');
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-wpp', keywords: ['whatsapp'], text: 'Resposta whatsapp', enabled: true });
+  await storage.set({ replies: r });
+  await customerSays(C1, 'posso falar pelo whatsapp?');
+  await until(async () => /esperando a caixa de mensagem ficar vazia/.test((await worker.evaluate(() => chrome.storage.session.get('screen'))).screen.kwNote), 8000, 'nota caixa ocupada');
+  await send(C1);
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta whatsapp'), 'Resposta whatsapp');
+  await send(C1);
+});
+
 await step('saudação pausada (botão geral) também pausa as respostas', async () => {
   const { config } = await storage.get('config');
   await storage.set({ config: { ...config, enabled: false } });
@@ -342,6 +373,24 @@ await step('modo automático: texto digitado por você continua bloqueando (comp
   assert.match(screen.note, /esperando você enviar ou apagar/);
   await send(C3);
   await until(() => gadget(C5).evaluate(() => window.sent.length), 25000, 'saudação Bruno depois de liberar');
+});
+
+await step('modo automático: outro cliente novo esperando a saudação não segura a resposta da conversa aberta', async () => {
+  const { config } = await storage.get('config');
+  await storage.set({ config: { ...config, agentName: '' } }); // sem "Seu nome" o automático não consegue cumprimentar
+  const C8 = '88888888-8888-4888-8888-888888888888';
+  await page.evaluate(([c]) => window.addClient('Novo Cliente', c, 'oi'), [C8]);
+  await send(C3);
+  await page.click(`#ember-${C1.slice(0, 8)} button`);
+  await sleep(1500);
+  const r = (await storage.get('replies')).replies;
+  r.items.push({ id: 'x-auto', keywords: ['protocolo'], text: 'Seu protocolo é…', enabled: true });
+  await storage.set({ replies: r });
+  await customerSays(C1, 'qual meu protocolo?');
+  assert.equal(await until(async () => (await editorText(C1)) || null, 8000, 'resposta com cliente novo pendente'), 'Seu protocolo é…');
+  await send(C1);
+  assert.equal((await gadget(C8).evaluate(() => window.sent)).length, 0);
+  await storage.set({ config });
 });
 
 await step('modo API: as respostas por palavra-chave continuam funcionando na tela', async () => {
