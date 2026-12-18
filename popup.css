@@ -241,3 +241,36 @@ details summary { cursor: pointer; font-weight: 600; list-style-position: inside
 .kw-key-help { margin: 4px 0 0; }
 .kw-key-msg { margin: 4px 0 0; }
 .kw-key-msg[data-kind="bad"] { color: var(--bad); }
+
+/* prioridade (ordem da lista) */
+.kw-order-help { margin: 0; }
+.kw-handle { cursor: grab; color: var(--muted); font-size: 15px; line-height: 1; padding: 2px 3px; border-radius: 5px; user-select: none; touch-action: none; }
+.kw-handle:hover { color: var(--accent); background: var(--chip); }
+.kw-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.kw-handle[aria-disabled="true"] { cursor: default; opacity: .35; background: none; color: var(--muted); }
+.kw-pos { flex: none; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 999px; background: var(--chip); color: var(--chip-text); font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
+.kw-item.dragging { opacity: .45; }
+.kw-item.drop-before { box-shadow: 0 -3px 0 var(--accent); }
+.kw-item.drop-after { box-shadow: 0 3px 0 var(--accent); }
+.kw-item.moved { border-color: var(--accent); }
+.kw-meta { margin: 0; font-size: 11px; color: var(--muted); }
+
+/* mensagens com o mesmo texto */
+.kw-dups { display: grid; gap: 6px; }
+.kw-dups[hidden] { display: none; }
+.kw-dup { display: grid; gap: 6px; border: 1px dashed var(--wait); border-radius: 8px; padding: 8px 10px; background: var(--warn-bg); color: var(--warn-text); }
+.kw-dup p { margin: 0; overflow-wrap: anywhere; }
+.kw-dup button { justify-self: end; padding: 3px 10px; font-size: 12px; }
+
+/* exportar / importar */
+.kw-io { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-top: 6px; border-top: 1px solid var(--border); }
+.kw-io button { padding: 3px 10px; font-size: 12px; }
+.kw-io-msg { margin: 0; }
+.kw-io-msg[data-kind="ok"] { color: var(--ok); }
+.kw-io-msg[data-kind="bad"] { color: var(--bad); }
+.kw-import-ask { display: grid; gap: 6px; border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; }
+.kw-import-ask[hidden] { display: none; }
+.kw-import-ask p { margin: 0; overflow-wrap: anywhere; }
+.kw-import-ask button { padding: 4px 10px; font-size: 12px; }
+.kw-import-ask .danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--border)); }
+#kw-repeat { margin-bottom: 6px; }

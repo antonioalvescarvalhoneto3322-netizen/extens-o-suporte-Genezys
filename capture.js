@@ -287,7 +287,7 @@ async function extensionState() {
       '',
       '----- Estado da extensão',
       `Ligada: ${config.enabled !== false ? 'sim' : 'não'} · modo: ${config.mode || '?'} · "Seu nome" preenchido: ${config.agentName ? 'sim' : 'não'}`,
-      `Respostas por palavra-chave: ${replies?.enabled === false ? 'DESLIGADAS' : 'ligadas'} · ${items.filter((i) => i.enabled !== false).length} ativas de ${items.length} · sugestões já feitas (conversa+resposta): ${Object.keys(all).filter((k) => k.startsWith('k:')).length}`,
+      `Respostas por palavra-chave: ${replies?.enabled === false ? 'DESLIGADAS' : 'ligadas'} · ${items.filter((i) => i.enabled !== false).length} ativas de ${items.length} · respostas já enviadas (conversa+resposta): ${Object.keys(all).filter((k) => k.startsWith('k:')).length}`,
     ];
     if (!screen) lines.push('Tela: nenhum aviso do Genesys (a aba está aberta? foi recarregada depois de atualizar a extensão?)');
     else {

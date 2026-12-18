@@ -107,13 +107,15 @@
 
   // ------------------------------------------------------------ respostas por palavra-chave
   // Ficam em chrome.storage.local, na chave REPLIES_KEY (separada de "config", que continua igual):
-  //   { enabled: true, items: [{ id, keywords: ['esqueci a senha', ...], text, enabled, createdAt, updatedAt }] }
-  // A ordem de "items" é a ordem da lista na extensão (usada para desempatar).
+  //   { enabled: true, items: [{ id, keywords: ['esqueci a senha', ...], text, enabled, repeatMin, createdAt, updatedAt }] }
+  // A ordem de "items" é a ordem da lista na extensão = a prioridade (a de cima ganha; você muda arrastando).
+  // repeatMin: null = sugerida no máximo uma vez por conversa; N = pode voltar N minutos depois de enviada.
 
   const REPLIES_KEY = 'replies';
   const MAX_KEYWORDS = 30;
   const MAX_KEYWORD_LEN = 80;
   const MAX_REPLY_LEN = 1000;
+  const MAX_REPEAT_MIN = 24 * 60;
 
   /** Exemplos colocados só na primeira instalação (o usuário pode editar ou apagar). */
   const DEFAULT_REPLIES = [
@@ -165,12 +167,20 @@
   const newId = () =>
     typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `r${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 
-  function makeReply({ keywords, text, enabled = true } = {}, now = Date.now()) {
+  /** "Repetir na mesma conversa": null = não (uma vez por conversa); N = minutos de espera depois de enviada (0 = sem espera). */
+  function normalizeRepeat(value) {
+    if (value === null || value === undefined || value === '' || value === false) return null;
+    const n = Math.round(Number(value));
+    return Number.isFinite(n) && n >= 0 ? Math.min(n, MAX_REPEAT_MIN) : null;
+  }
+
+  function makeReply({ keywords, text, enabled = true, repeatMin = null } = {}, now = Date.now()) {
     return {
       id: newId(),
       keywords: parseKeywords(keywords),
       text: String(text ?? '').trim().slice(0, MAX_REPLY_LEN),
       enabled: enabled !== false,
+      repeatMin: normalizeRepeat(repeatMin),
       createdAt: now,
       updatedAt: now,
     };
@@ -196,6 +206,7 @@
         keywords,
         text,
         enabled: raw.enabled !== false,
+        repeatMin: normalizeRepeat(raw.repeatMin),
         createdAt: Number(raw.createdAt) || 0,
         updatedAt: Number(raw.updatedAt) || 0,
       });
@@ -212,11 +223,39 @@
     return new RegExp(`(?:^| )${escapeRegex(base)}${wildcard ? '[\\p{L}\\p{N}]*' : ''}(?= |$)`, 'u');
   }
 
+  const kwBase = (norm) => norm.replace(/\*$/, '');
+  /** `inner` aparece dentro de `outer` como palavras inteiras e é menor? ("certificado" em "certificado vencido") */
+  const containedIn = (inner, outer) => inner.length < outer.length && ` ${outer} `.includes(` ${inner} `);
+
   /**
-   * Todas as correspondências de respostas ATIVAS numa mensagem, da melhor para a pior. Regra (previsível):
-   *   1. a palavra-chave mais específica (mais longa) ganha: "certificado vencido" ganha de "certificado";
-   *   2. empate: a resposta que está mais acima na lista.
-   * Cada resposta aparece uma vez só (com a melhor palavra-chave dela). `skipIds`: respostas a ignorar.
+   * Ordena correspondências (de uma ou de várias mensagens do cliente), da que vale para a que perde. Regra:
+   *   1. a de cima ganha: vale a resposta que está mais acima na lista (a ordem você muda arrastando);
+   *   2. exceção: se todas as chaves que uma resposta achou estão dentro de chaves mais completas que OUTRA resposta
+   *      achou ("certificado" dentro de "certificado vencido"), ela perde para a mais completa.
+   * positionOf(id): posição na lista (padrão: a posição em que a correspondência foi achada).
+   * Cada item volta com `position`, `dominated` e, se perdeu pela exceção, `beatenBy` (a chave mais completa).
+   */
+  function rankMatches(hits, positionOf) {
+    const list = (hits || []).map((h) => ({ ...h, matched: h.matched || [kwBase(normalizeKeyword(h.keyword))] }));
+    const ranked = list.map((h) => {
+      let beatenBy = null;
+      const dominated = h.matched.every((kw) =>
+        list.some((o) => {
+          if (o.reply.id === h.reply.id) return false;
+          const big = o.matched.find((other) => containedIn(kw, other));
+          if (big && !beatenBy) beatenBy = (o.reply.keywords || []).find((k) => kwBase(normalizeKeyword(k)) === big) || big;
+          return Boolean(big);
+        }),
+      );
+      const position = positionOf ? positionOf(h.reply.id) : undefined;
+      return { ...h, position: position ?? h.order ?? 0, dominated, beatenBy: dominated ? beatenBy : null };
+    });
+    return ranked.sort((a, b) => a.dominated - b.dominated || a.position - b.position);
+  }
+
+  /**
+   * Todas as correspondências de respostas ATIVAS numa mensagem, da que vale para a que perde (regra em rankMatches).
+   * Cada resposta aparece uma vez só (com a chave mais longa que ela achou). `skipIds`: respostas a ignorar.
    */
   function matchReplies(message, store, { skipIds } = {}) {
     const text = normalizeText(message);
@@ -225,20 +264,209 @@
     (store.items || []).forEach((item, order) => {
       if (!item || item.enabled === false || !String(item.text ?? '').trim()) return;
       if (skipIds && skipIds.has(item.id)) return;
+      const matched = [];
       let best = null;
       for (const kw of item.keywords || []) {
         const norm = normalizeKeyword(kw);
         if (!norm || !keywordRegex(norm).test(text)) continue;
-        const weight = norm.replace(/\*$/, '').length;
-        if (!best || weight > best.weight) best = { keyword: kw, weight };
+        const base = kwBase(norm);
+        matched.push(base);
+        if (!best || base.length > best.weight) best = { keyword: kw, weight: base.length };
       }
-      if (best) found.push({ reply: item, keyword: best.keyword, weight: best.weight, order });
+      if (best) found.push({ reply: item, keyword: best.keyword, weight: best.weight, order, matched });
     });
-    return found.sort((a, b) => b.weight - a.weight || a.order - b.order);
+    return rankMatches(found);
   }
 
-  /** A melhor resposta para a mensagem (ou null). */
+  /** A resposta que vale para a mensagem (ou null). */
   const findReply = (message, store, opts) => matchReplies(message, store, opts)[0] || null;
+
+  /**
+   * Respostas que não podem ser sugeridas agora numa conversa. used: Map(id -> quando foi enviada pela última vez).
+   * Sem "repetir": uma vez por conversa. Com repeatMin = N: volta a valer N minutos depois do último envio
+   * (0 = sempre que o cliente escrever a chave de novo).
+   */
+  function blockedReplies(items, used, now = Date.now()) {
+    const blocked = new Set();
+    for (const item of items || []) {
+      if (!item || !used || !used.has(item.id)) continue;
+      const rep = normalizeRepeat(item.repeatMin);
+      const at = Number(used.get(item.id)) || 0;
+      if (rep == null || now - at < rep * 60_000) blocked.add(item.id);
+    }
+    return blocked;
+  }
+
+  /**
+   * A mensagem é (quase) o texto sugerido? Aceita pequenas mudanças (nome trocado, palavra a mais ou a menos):
+   * basta 70% das palavras da sugestão aparecerem na mensagem. Usado para saber se a sugestão foi enviada.
+   */
+  function similarText(message, suggestion) {
+    const a = normalizeText(message);
+    const b = normalizeText(suggestion);
+    if (!a || !b) return false;
+    if (a === b || a.includes(b)) return true;
+    const words = b.split(' ');
+    const have = new Set(a.split(' '));
+    return words.filter((w) => have.has(w)).length / words.length >= 0.7;
+  }
+
+  // ------------------------------------------------------------ juntar, exportar e importar (painel)
+
+  const sameText = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
+
+  /** Grupos de 2+ mensagens com o mesmo texto e as mesmas opções (ativa, repetir), na ordem da lista. */
+  function duplicateGroups(items) {
+    const groups = new Map();
+    for (const item of items || []) {
+      if (!item || !sameText(item.text)) continue;
+      const key = JSON.stringify([sameText(item.text), item.enabled !== false, normalizeRepeat(item.repeatMin)]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    return [...groups.values()].filter((g) => g.length > 1);
+  }
+
+  /**
+   * Junta as mensagens `ids` na que está mais acima: ela fica com todas as chaves (sem repetir) e as outras saem.
+   * Devolve { store, keepId, removedIds, keywords } ou { error } (nada muda).
+   */
+  function mergeReplies(store, ids, now = Date.now()) {
+    const members = (store.items || []).filter((i) => ids.includes(i.id));
+    if (members.length < 2) return { error: 'Essas mensagens não estão mais na lista.' };
+    const seen = new Set();
+    const keywords = [];
+    for (const kw of members.flatMap((m) => m.keywords)) {
+      const n = normalizeKeyword(kw);
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      keywords.push(kw);
+    }
+    if (keywords.length > MAX_KEYWORDS) return { error: `Juntas teriam ${keywords.length} chaves (o limite é ${MAX_KEYWORDS} por mensagem).` };
+    const keep = members[0];
+    const removedIds = members.slice(1).map((m) => m.id);
+    const items = store.items
+      .filter((i) => !removedIds.includes(i.id))
+      .map((i) => (i.id === keep.id ? { ...i, keywords, updatedAt: now } : i));
+    return { store: { ...store, items }, keepId: keep.id, removedIds, keywords };
+  }
+
+  const EXPORT_FORMAT = 'saudacao-genesys-respostas';
+
+  /** Conteúdo do arquivo de cópia de segurança (só as mensagens, na ordem da lista). */
+  function exportReplies(store, { version = '', now = new Date() } = {}) {
+    return {
+      formato: EXPORT_FORMAT,
+      versao: 1,
+      extensao: version,
+      exportadoEm: now.toISOString(),
+      mensagens: (store.items || []).map((i) => ({
+        texto: i.text,
+        chaves: [...(i.keywords || [])],
+        ativa: i.enabled !== false,
+        repetirAposMinutos: normalizeRepeat(i.repeatMin),
+      })),
+    };
+  }
+
+  /**
+   * Lê um arquivo exportado (aceita também só a lista). Devolve { items: [{ text, keywords, enabled, repeatMin }], invalid }.
+   * Lança Error com a explicação se não for um arquivo de mensagens.
+   */
+  function parseImport(raw) {
+    let data = raw;
+    if (typeof raw === 'string') {
+      try {
+        data = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      } catch {
+        throw new Error('o arquivo não é um JSON válido');
+      }
+    }
+    const list = Array.isArray(data) ? data : Array.isArray(data?.mensagens) ? data.mensagens : Array.isArray(data?.items) ? data.items : null;
+    if (!list) throw new Error('não encontrei a lista de mensagens no arquivo');
+    const items = [];
+    let invalid = 0;
+    for (const m of list) {
+      if (!m || typeof m !== 'object') {
+        invalid++;
+        continue;
+      }
+      const text = String(m.texto ?? m.text ?? '').trim().slice(0, MAX_REPLY_LEN);
+      const keywords = parseKeywords(m.chaves ?? m.keywords ?? []);
+      if (!text || !keywords.length) {
+        invalid++;
+        continue;
+      }
+      items.push({ text, keywords, enabled: (m.ativa ?? m.enabled) !== false, repeatMin: normalizeRepeat(m.repetirAposMinutos ?? m.repeatMin) });
+    }
+    if (!items.length) throw new Error('o arquivo não tem nenhuma mensagem com texto e chave');
+    return { items, invalid };
+  }
+
+  /**
+   * Junta mensagens importadas com as atuais. Mesmo texto: acrescenta as chaves que faltam. Texto novo: mensagem nova
+   * no fim da lista. Chave que já dispara outra mensagem fica de fora (a mesma chave nunca fica em duas mensagens).
+   */
+  function importMerge(store, incoming, now = Date.now()) {
+    const items = (store.items || []).map((i) => ({ ...i, keywords: [...i.keywords] }));
+    const owner = new Map(); // chave normalizada -> id da mensagem
+    for (const i of items) for (const k of i.keywords) if (!owner.has(normalizeKeyword(k))) owner.set(normalizeKeyword(k), i.id);
+    let added = 0;
+    let updated = 0;
+    let skippedKeys = 0;
+    let skippedItems = 0;
+    for (const inc of incoming) {
+      const target = items.find((i) => sameText(i.text) === sameText(inc.text)) || null;
+      const fresh = [];
+      for (const k of inc.keywords) {
+        const who = owner.get(normalizeKeyword(k));
+        if (who && target && who === target.id) continue; // já está nela
+        if (who) skippedKeys++; // já dispara outra mensagem
+        else fresh.push(k);
+      }
+      if (target) {
+        const take = fresh.slice(0, Math.max(0, MAX_KEYWORDS - target.keywords.length));
+        skippedKeys += fresh.length - take.length;
+        if (take.length) {
+          target.keywords.push(...take);
+          target.updatedAt = now;
+          updated++;
+          for (const k of take) owner.set(normalizeKeyword(k), target.id);
+        }
+      } else if (fresh.length) {
+        const item = makeReply({ keywords: fresh, text: inc.text, enabled: inc.enabled, repeatMin: inc.repeatMin }, now);
+        items.push(item);
+        added++;
+        for (const k of item.keywords) owner.set(normalizeKeyword(k), item.id);
+      } else skippedItems++;
+    }
+    return { store: { ...store, items }, added, updated, skippedKeys, skippedItems };
+  }
+
+  /** Troca todas as mensagens pelas importadas (na ordem do arquivo; chave repetida fica só na primeira). */
+  function importReplace(store, incoming, now = Date.now()) {
+    const owner = new Set();
+    const items = [];
+    let skippedKeys = 0;
+    let skippedItems = 0;
+    for (const inc of incoming) {
+      const keys = [];
+      for (const k of inc.keywords) {
+        const n = normalizeKeyword(k);
+        if (owner.has(n)) skippedKeys++;
+        else {
+          owner.add(n);
+          keys.push(k);
+        }
+      }
+      if (!keys.length) {
+        skippedItems++;
+        continue;
+      }
+      items.push(makeReply({ keywords: keys, text: inc.text, enabled: inc.enabled, repeatMin: inc.repeatMin }, now));
+    }
+    return { store: { ...store, items }, added: items.length, skippedKeys, skippedItems };
+  }
 
   globalThis.SaudacaoLib = {
     REPLIES_KEY,
@@ -252,6 +480,17 @@
     normalizeRepliesStore,
     matchReplies,
     findReply,
+    rankMatches,
+    blockedReplies,
+    similarText,
+    normalizeRepeat,
+    duplicateGroups,
+    mergeReplies,
+    exportReplies,
+    parseImport,
+    importMerge,
+    importReplace,
+    EXPORT_FORMAT,
     DEFAULT_TEMPLATE,
     DEFAULT_CONFIG,
     normalizeConfig,

@@ -5,8 +5,10 @@ import { REPLIES_KEY, normalizeConfig, normalizeRepliesStore } from './lib.js';
 
 const HANDLED_TTL_MS = 3 * 24 * 3600_000;
 const MAX_LOG = 30;
+const STATS_KEY = 'replyStats'; // { [id da resposta]: { suggested, sent, lastSuggestedAt, lastSentAt } }
 
 let logChain = Promise.resolve();
+let statsChain = Promise.resolve();
 
 // ---------------------------------------------------------------- armazenamento
 
@@ -17,7 +19,7 @@ async function getConfig() {
 
 async function pruneHandled() {
   const all = await chrome.storage.local.get(null);
-  // h: conversa já cumprimentada · k: resposta por palavra-chave já sugerida naquela conversa
+  // h: conversa já cumprimentada · k: resposta por palavra-chave já enviada naquela conversa
   const old = Object.keys(all).filter((k) => /^[hsk]:/.test(k) && Date.now() - all[k] > HANDLED_TTL_MS);
   if (old.length) await chrome.storage.local.remove(old);
 }
@@ -31,6 +33,74 @@ function addLog(entry) {
     })
     .catch((e) => console.error('[saudação] log', e));
   return logChain;
+}
+
+// ---------------------------------------------------------------- contadores das respostas por palavra-chave
+
+/** Lê, muda e grava os contadores, um de cada vez (a tela e o painel podem mexer ao mesmo tempo). */
+function editStats(change) {
+  statsChain = statsChain
+    .then(async () => {
+      const { [STATS_KEY]: current } = await chrome.storage.local.get(STATS_KEY);
+      const stats = current && typeof current === 'object' ? { ...current } : {};
+      await change(stats);
+      await chrome.storage.local.set({ [STATS_KEY]: stats });
+    })
+    .catch((e) => console.error('[saudação] contadores', e));
+  return statsChain;
+}
+
+/** "sugerida" (escrita na caixa) ou "enviada" (apareceu na conversa como mensagem sua). */
+function countStat(replyId, event) {
+  if (typeof replyId !== 'string' || !replyId || !['suggested', 'sent'].includes(event)) return;
+  editStats((stats) => {
+    const s = { suggested: 0, sent: 0, ...(stats[replyId] || {}) };
+    s[event] = (Number(s[event]) || 0) + 1;
+    s[event === 'sent' ? 'lastSentAt' : 'lastSuggestedAt'] = Date.now();
+    stats[replyId] = s;
+  });
+}
+
+/**
+ * Mensagens juntadas no painel: os contadores são somados na que ficou, e o "já enviada nesta conversa" (k:) das
+ * que saíram passa para ela (para não sugerir de novo, numa conversa em andamento, o que já foi enviado).
+ */
+async function mergeUsage(into, from) {
+  if (typeof into !== 'string' || !Array.isArray(from) || !from.length) return;
+  await editStats((stats) => {
+    const s = { suggested: 0, sent: 0, ...(stats[into] || {}) };
+    for (const id of from) {
+      const o = stats[id];
+      if (o) {
+        s.suggested += Number(o.suggested) || 0;
+        s.sent += Number(o.sent) || 0;
+        for (const k of ['lastSuggestedAt', 'lastSentAt']) if (o[k] && o[k] > (s[k] || 0)) s[k] = o[k];
+      }
+      delete stats[id];
+    }
+    if (s.suggested || s.sent) stats[into] = s;
+  });
+  const all = await chrome.storage.local.get(null);
+  const moved = {};
+  const old = [];
+  for (const [key, at] of Object.entries(all)) {
+    const m = /^k:(.+):([^:]+)$/.exec(key);
+    if (!m || !from.includes(m[2])) continue;
+    const target = `k:${m[1]}:${into}`;
+    moved[target] = Math.max(Number(moved[target] ?? all[target]) || 0, Number(at) || 0);
+    old.push(key);
+  }
+  if (old.length) {
+    await chrome.storage.local.set(moved);
+    await chrome.storage.local.remove(old);
+  }
+}
+
+function removeStats(ids) {
+  if (!Array.isArray(ids) || !ids.length) return;
+  editStats((stats) => {
+    for (const id of ids) delete stats[id];
+  });
 }
 
 // ---------------------------------------------------------------- status / avisos
@@ -117,6 +187,9 @@ async function injectIntoOpenTabs() {
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.type === 'screen:status') saveScreenStatus(sender, msg.status).catch(() => {});
   if (msg?.type === 'screen:log') saveScreenLog(msg.entry || {}).catch(() => {});
+  if (msg?.type === 'kw:stat') countStat(msg.replyId, msg.event);
+  if (msg?.type === 'kw:stats-edit' && msg.op === 'merge') mergeUsage(msg.into, msg.from).catch(() => {});
+  if (msg?.type === 'kw:stats-edit' && msg.op === 'remove') removeStats(msg.ids);
   return false;
 });
 

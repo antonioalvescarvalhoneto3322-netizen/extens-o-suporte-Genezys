@@ -97,6 +97,14 @@
         </div>
         <p class="small muted kw-key-help">Uma chave por vez (pode colar várias separadas por vírgula). Clique numa chave para editar; × remove.</p>
         <p id="kw-key-msg" class="small kw-key-msg" hidden></p>
+        <label class="label" for="kw-repeat">Repetir na mesma conversa</label>
+        <select id="kw-repeat">
+          <option value="">Não — só uma vez por conversa</option>
+          <option value="0">Sim — sempre que o cliente escrever a chave de novo</option>
+          <option value="10">Sim — de novo só depois de 10 minutos</option>
+          <option value="30">Sim — de novo só depois de 30 minutos</option>
+          <option value="60">Sim — de novo só depois de 1 hora</option>
+        </select>
         <p id="kw-form-msg" class="warning" hidden></p>
         <div class="row">
           <label class="kw-active"><input type="checkbox" id="kw-item-enabled" checked> Ativa</label>
@@ -105,6 +113,9 @@
         </div>
       </form>
 
+      <div id="kw-dups" class="kw-dups" hidden></div>
+      <p id="kw-io-msg" class="small kw-io-msg" hidden></p>
+      <p class="small muted kw-order-help">Se mais de uma mensagem combinar, vale a de número menor. Para mudar a ordem, arraste pela alça <span aria-hidden="true">⠿</span> (ou clique nela e use as setas ↑ ↓).</p>
       <ul id="kw-list" class="kw-list"></ul>
 
       <div class="kw-test">
@@ -112,7 +123,21 @@
         <input id="kw-try" type="text" autocomplete="off" placeholder="ex.: Bom dia, esqueci a senha do certificado">
         <p id="kw-try-result" class="small muted"></p>
       </div>
-      <p class="small muted kw-rules">Regras: não diferencia maiúsculas, minúsculas e acentos; só acha palavras inteiras (“senha” não acha “senhas”, a não ser que você escreva “senha*”). Se várias combinarem, vale a palavra-chave mais longa; empate: a resposta mais acima na lista. Cada resposta é sugerida no máximo uma vez por conversa, e nunca por cima do que já está escrito. <span id="kw-version"></span></p>
+      <div class="kw-io">
+        <span class="small muted">Cópia de segurança:</span>
+        <button type="button" id="kw-export" class="ghost">Exportar</button>
+        <button type="button" id="kw-import" class="ghost">Importar</button>
+        <input type="file" id="kw-import-file" accept=".json,application/json" hidden>
+      </div>
+      <div id="kw-import-ask" class="kw-import-ask" hidden>
+        <p id="kw-import-info" class="small"></p>
+        <div class="row">
+          <button type="button" id="kw-import-cancel" class="ghost">Cancelar</button>
+          <button type="button" id="kw-import-replace" class="ghost danger">Substituir todas</button>
+          <button type="button" id="kw-import-merge" class="primary">Juntar com as atuais</button>
+        </div>
+      </div>
+      <p class="small muted kw-rules">Regras: não diferencia maiúsculas, minúsculas e acentos; só acha palavras inteiras (“senha” não acha “senhas”, a não ser que você escreva “senha*”). Se várias combinarem, vale a que está mais acima na lista; exceção: se uma chave está dentro de outra mais completa que também apareceu (“certificado” em “certificado vencido”), a mais completa ganha. Cada resposta só conta como usada quando você envia; usada, não é sugerida de novo na mesma conversa (a não ser que tenha “Repetir”). Nunca escreve por cima do que já está na caixa. <span id="kw-version"></span></p>
     </div>
   </details>
 

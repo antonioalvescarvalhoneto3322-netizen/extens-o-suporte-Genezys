@@ -1,6 +1,25 @@
 // Painel "Respostas por palavra-chave" do popup. Independente do popup.js (que cuida da saudação):
 // lê e grava só a chave REPLIES_KEY do chrome.storage.local.
-import { MAX_KEYWORDS, REPLIES_KEY, findReply, makeReply, normalizeKeyword, normalizeRepliesStore, normalizeText, parseKeywords, renderTemplate } from './lib.js';
+import {
+  MAX_KEYWORDS,
+  REPLIES_KEY,
+  duplicateGroups,
+  exportReplies,
+  importMerge,
+  importReplace,
+  makeReply,
+  matchReplies,
+  mergeReplies,
+  normalizeKeyword,
+  normalizeRepeat,
+  normalizeRepliesStore,
+  normalizeText,
+  parseImport,
+  parseKeywords,
+  renderTemplate,
+} from './lib.js';
+
+const STATS_KEY = 'replyStats';
 
 const $ = (id) => document.getElementById(id);
 
@@ -9,6 +28,9 @@ let editingId = null; // null = nenhum; '' = nova resposta
 let confirmDeleteId = null;
 let writeChain = Promise.resolve();
 let agentName = ''; // da configuração da saudação, só para a prévia do teste
+let stats = {}; // contadores por resposta (gravados pelo service worker)
+let dragId = null; // resposta sendo arrastada
+let renderPending = false; // chegou mudança durante o arraste: desenha no fim
 
 /** Lê o atual, aplica a mudança e grava (em fila, para dois cliques rápidos não se atropelarem). */
 function update(mutate) {
@@ -42,13 +64,46 @@ function renderCount() {
       : '· desligado';
 }
 
-function itemEl(item) {
+const minutesLabel = (m) => (m < 60 ? `${m} min` : m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : m === 60 ? '1 hora' : `${m / 60} horas`);
+
+/** "Sugerida 3× · enviada 2× · repete depois de 30 min" */
+function metaText(item) {
+  const s = stats[item.id];
+  const parts = [s && (s.suggested || s.sent) ? `sugerida ${s.suggested || 0}× · enviada ${s.sent || 0}×` : 'ainda não foi sugerida'];
+  if (item.repeatMin != null) parts.push(item.repeatMin === 0 ? 'repete quando o cliente escrever de novo' : `repete depois de ${minutesLabel(item.repeatMin)}`);
+  const text = parts.join(' · ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function itemEl(item, index, canMove) {
   const li = document.createElement('li');
   li.className = `kw-item${item.enabled ? '' : ' off'}${editingId === item.id ? ' editing' : ''}`;
   li.dataset.id = item.id;
 
   const top = document.createElement('div');
   top.className = 'kw-item-top';
+  // Alça para mudar a prioridade: arrastar, ou clicar e usar as setas.
+  const handle = document.createElement('span');
+  handle.className = 'kw-handle';
+  handle.textContent = '⠿';
+  handle.setAttribute('role', 'button');
+  handle.tabIndex = canMove ? 0 : -1;
+  handle.setAttribute('aria-disabled', String(!canMove));
+  handle.title = canMove ? 'Arraste para mudar a prioridade (ou clique e use as setas ↑ ↓)' : 'Limpe a pesquisa para mudar a ordem';
+  handle.setAttribute('aria-label', `Mover: posição ${index + 1} de ${store.items.length}. Use as setas para cima e para baixo.`);
+  handle.addEventListener('pointerdown', () => {
+    if (canMove) li.draggable = true;
+  });
+  handle.addEventListener('keydown', (e) => {
+    if (!canMove || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+    e.preventDefault();
+    moveBy(item.id, e.key === 'ArrowUp' ? -1 : 1);
+  });
+  const pos = document.createElement('span');
+  pos.className = 'kw-pos';
+  pos.textContent = String(index + 1);
+  pos.title = 'Prioridade: se mais de uma mensagem combinar, vale a de número menor';
+  top.append(handle, pos);
   const tags = document.createElement('div');
   tags.className = 'kw-tags';
   for (const kw of item.keywords) {
@@ -87,6 +142,10 @@ function itemEl(item) {
   text.textContent = item.text;
   text.title = item.text;
 
+  const meta = document.createElement('p');
+  meta.className = 'kw-meta';
+  meta.textContent = metaText(item);
+
   const actions = document.createElement('div');
   actions.className = 'kw-actions';
   const edit = document.createElement('button');
@@ -114,21 +173,26 @@ function itemEl(item) {
     if (editingId === item.id) closeForm();
     update((s) => {
       s.items = s.items.filter((i) => i.id !== item.id);
-    });
+    }).then(() => chrome.runtime.sendMessage({ type: 'kw:stats-edit', op: 'remove', ids: [item.id] }).catch(() => {}));
   });
   actions.append(edit, del);
 
-  li.append(top, text, actions);
+  li.append(top, text, meta, actions);
   return li;
 }
 
 function render() {
+  if (dragId) {
+    renderPending = true; // não troca a lista no meio de um arraste
+    return;
+  }
   $('kw-enabled').checked = store.enabled;
   renderCount();
+  renderDups();
   const query = normalizeText($('kw-search').value);
   const list = $('kw-list');
-  const items = store.items.filter((i) => matchesSearch(i, query));
-  list.replaceChildren(...items.map(itemEl));
+  const items = store.items.map((item, index) => ({ item, index })).filter(({ item }) => matchesSearch(item, query));
+  list.replaceChildren(...items.map(({ item, index }) => itemEl(item, index, !query)));
   if (!items.length) {
     const li = document.createElement('li');
     li.className = 'kw-empty';
@@ -301,6 +365,7 @@ function openForm(id) {
   $('kw-key-input').value = '';
   $('kw-text').value = item ? item.text : '';
   $('kw-item-enabled').checked = item ? item.enabled : true;
+  setRepeatSelect(item ? item.repeatMin : null);
   $('kw-save').textContent = item ? 'Salvar alterações' : 'Adicionar mensagem';
   showFormMsg('');
   showKeyMsg('');
@@ -330,12 +395,28 @@ function onSubmit(e) {
   if (!text) return showFormMsg('Escreva a mensagem.');
   if (!keywords.length) return showFormMsg('Adicione pelo menos uma chave.');
   const enabled = $('kw-item-enabled').checked;
+  const repeatMin = normalizeRepeat($('kw-repeat').value);
   const id = editingId;
   update((s) => {
     const it = id ? s.items.find((i) => i.id === id) : null;
-    if (it) Object.assign(it, { keywords, text, enabled, updatedAt: Date.now() });
-    else s.items.push(makeReply({ keywords, text, enabled }));
+    if (it) Object.assign(it, { keywords, text, enabled, repeatMin, updatedAt: Date.now() });
+    else s.items.push(makeReply({ keywords, text, enabled, repeatMin }));
   }).then(closeForm);
+}
+
+/** Opção "Repetir na mesma conversa" do formulário (valor fora da lista, ex.: importado, ganha uma opção própria). */
+function setRepeatSelect(repeatMin) {
+  const select = $('kw-repeat');
+  select.querySelectorAll('option[data-custom]').forEach((o) => o.remove());
+  const value = repeatMin == null ? '' : String(repeatMin);
+  if (![...select.options].some((o) => o.value === value)) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.dataset.custom = '1';
+    opt.textContent = `Sim — de novo só depois de ${minutesLabel(repeatMin)}`;
+    select.append(opt);
+  }
+  select.value = value;
 }
 
 function insertVariable(variable) {
@@ -359,15 +440,269 @@ function renderTry() {
     out.textContent = 'As respostas por palavra-chave estão desligadas.';
     return;
   }
-  const hit = findReply(message, store);
-  if (!hit) {
+  const [win, ...rest] = matchReplies(message, store);
+  if (!win) {
     out.dataset.kind = '';
     out.textContent = 'Nenhuma resposta ativa combina com essa mensagem.';
     return;
   }
-  const text = renderTemplate(hit.reply.text, { customerName: 'Maria', agentName: agentName || '(seu nome)' });
+  const text = renderTemplate(win.reply.text, { customerName: 'Maria', agentName: agentName || '(seu nome)' });
+  const lines = [`Palavra-chave “${win.keyword}” (nº ${win.position + 1}) → ${text}`];
+  const others = rest.filter((h) => !h.dominated);
+  if (others.length) {
+    lines.push(`Também combinam: ${others.map((h) => `“${h.keyword}” (nº ${h.position + 1})`).join(', ')}. Vale a que está mais acima na lista.`);
+  }
+  for (const h of rest.filter((x) => x.dominated)) lines.push(`“${h.keyword}” (nº ${h.position + 1}) perde para “${h.beatenBy}”, que é mais completa.`);
   out.dataset.kind = 'ok';
-  out.textContent = `Palavra-chave “${hit.keyword}” → ${text}`;
+  out.textContent = lines.join('\n');
+}
+
+// ------------------------------------------------------------ ordem (prioridade)
+
+function flash(id) {
+  const li = document.querySelector(`.kw-item[data-id="${CSS.escape(id)}"]`);
+  if (!li) return;
+  li.classList.add('moved');
+  setTimeout(() => li.classList.remove('moved'), 900);
+}
+
+/** Move a resposta `id` para antes/depois de `targetId`. */
+function moveTo(id, targetId, after) {
+  return update((s) => {
+    const from = s.items.findIndex((i) => i.id === id);
+    if (from < 0 || id === targetId) return;
+    const [it] = s.items.splice(from, 1);
+    const to = s.items.findIndex((i) => i.id === targetId);
+    s.items.splice(to < 0 ? from : after ? to + 1 : to, 0, it);
+  }).then(() => flash(id));
+}
+
+/** Sobe (-1) ou desce (+1) uma posição — pelo teclado. */
+function moveBy(id, delta) {
+  return update((s) => {
+    const from = s.items.findIndex((i) => i.id === id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= s.items.length) return;
+    const [it] = s.items.splice(from, 1);
+    s.items.splice(to, 0, it);
+  }).then(() => {
+    flash(id);
+    document.querySelector(`.kw-item[data-id="${CSS.escape(id)}"] .kw-handle`)?.focus();
+  });
+}
+
+function clearDropMarks() {
+  document.querySelectorAll('.kw-item.drop-before, .kw-item.drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+}
+
+function dropTarget(e) {
+  const li = e.target.closest?.('.kw-item');
+  if (!li || !dragId || li.dataset.id === dragId) return null;
+  const r = li.getBoundingClientRect();
+  return { li, after: e.clientY > r.top + r.height / 2 };
+}
+
+function endDrag() {
+  dragId = null;
+  clearDropMarks();
+  document.querySelectorAll('.kw-item[draggable="true"], .kw-item.dragging').forEach((el) => {
+    el.draggable = false;
+    el.classList.remove('dragging');
+  });
+  if (renderPending) {
+    renderPending = false;
+    render();
+  }
+}
+
+function setupDrag() {
+  const list = $('kw-list');
+  list.addEventListener('dragstart', (e) => {
+    const li = e.target.closest?.('.kw-item');
+    if (!li || !li.draggable) return e.preventDefault();
+    dragId = li.dataset.id;
+    li.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', dragId);
+  });
+  list.addEventListener('dragover', (e) => {
+    if (!dragId) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    clearDropMarks();
+    const t = dropTarget(e);
+    if (t) t.li.classList.add(t.after ? 'drop-after' : 'drop-before');
+  });
+  list.addEventListener('drop', (e) => {
+    if (!dragId) return;
+    e.preventDefault();
+    const t = dropTarget(e);
+    const id = dragId;
+    endDrag();
+    if (t) moveTo(id, t.li.dataset.id, t.after);
+  });
+  list.addEventListener('dragend', endDrag);
+  document.addEventListener('pointerup', () => {
+    if (!dragId) document.querySelectorAll('.kw-item[draggable="true"]').forEach((el) => (el.draggable = false));
+  });
+}
+
+// ------------------------------------------------------------ mensagens com o mesmo texto
+
+function showIo(text, kind = '') {
+  const el = $('kw-io-msg');
+  el.textContent = text;
+  el.dataset.kind = kind;
+  el.hidden = !text;
+}
+
+function renderDups() {
+  const box = $('kw-dups');
+  const groups = duplicateGroups(store.items);
+  box.replaceChildren(
+    ...groups.map((group) => {
+      const row = document.createElement('div');
+      row.className = 'kw-dup';
+      const positions = group.map((i) => store.items.indexOf(i) + 1);
+      const p = document.createElement('p');
+      p.className = 'small';
+      p.textContent =
+        `${group.length} mensagens têm o mesmo texto (“${preview(group[0].text, 48)}”), nas posições ${positions.join(', ')}. ` +
+        `Juntas, viram uma só na posição ${positions[0]}, com as chaves: ${group.flatMap((i) => i.keywords).join(', ')}.`;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost kw-merge';
+      button.textContent = 'Juntar em uma';
+      button.addEventListener('click', () => mergeGroup(group.map((i) => i.id)));
+      row.append(p, button);
+      return row;
+    }),
+  );
+  box.hidden = !groups.length;
+}
+
+function mergeGroup(ids) {
+  let result = null;
+  return update((s) => {
+    result = mergeReplies(s, ids);
+    if (!result.error) s.items = result.store.items;
+  }).then(() => {
+    if (!result) return;
+    if (result.error) return showIo(result.error, 'bad');
+    if (editingId && ids.includes(editingId)) closeForm();
+    chrome.runtime.sendMessage({ type: 'kw:stats-edit', op: 'merge', into: result.keepId, from: result.removedIds }).catch(() => {});
+    showIo(`Pronto: ${ids.length} mensagens viraram uma só, com ${result.keywords.length} chaves.`, 'ok');
+  });
+}
+
+// ------------------------------------------------------------ exportar / importar
+
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+
+function onExport() {
+  const data = exportReplies(store, { version: chrome.runtime.getManifest().version });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  link.download = `respostas-genesys-${stamp()}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  showIo(`${store.items.length} ${store.items.length === 1 ? 'mensagem salva' : 'mensagens salvas'} na pasta Downloads.`, 'ok');
+}
+
+let importing = null; // { items, invalid }
+let replaceArmed = false;
+let replaceTimer = 0;
+
+async function onImportClick() {
+  // Na janelinha do ícone, o Chrome fecha a janelinha ao abrir a escolha de arquivo: importa numa aba.
+  const tab = await chrome.tabs.getCurrent().catch(() => null);
+  if (!tab) {
+    await chrome.storage.session.set({ openImport: Date.now() });
+    await chrome.runtime.openOptionsPage();
+    window.close();
+    return;
+  }
+  $('kw-import-file').value = '';
+  $('kw-import-file').click();
+}
+
+function disarmReplace() {
+  replaceArmed = false;
+  clearTimeout(replaceTimer);
+  $('kw-import-replace').textContent = 'Substituir todas';
+}
+
+function closeImport() {
+  importing = null;
+  disarmReplace();
+  $('kw-import-ask').hidden = true;
+}
+
+async function onImportFile() {
+  const file = $('kw-import-file').files[0];
+  if (!file) return;
+  try {
+    importing = parseImport(await file.text());
+    const keys = importing.items.reduce((n, i) => n + i.keywords.length, 0);
+    $('kw-import-info').textContent =
+      `“${file.name}”: ${importing.items.length} ${importing.items.length === 1 ? 'mensagem' : 'mensagens'}, ${keys} ${keys === 1 ? 'chave' : 'chaves'}` +
+      `${importing.invalid ? ` (${importing.invalid} sem texto ou sem chave ficam de fora)` : ''}. ` +
+      '“Juntar” acrescenta o que falta às suas mensagens; “Substituir” apaga as atuais e deixa só as do arquivo.';
+    disarmReplace();
+    $('kw-import-ask').hidden = false;
+    showIo('');
+  } catch (e) {
+    closeImport();
+    showIo(`Não deu para importar: ${e.message}.`, 'bad');
+  }
+}
+
+function importNote(r) {
+  const notes = [];
+  if (r.skippedKeys) notes.push(`${r.skippedKeys} ${r.skippedKeys === 1 ? 'chave ficou' : 'chaves ficaram'} de fora porque já ${r.skippedKeys === 1 ? 'dispara' : 'disparam'} outra mensagem`);
+  if (r.skippedItems) notes.push(`${r.skippedItems} ${r.skippedItems === 1 ? 'mensagem não entrou' : 'mensagens não entraram'} (todas as chaves já existiam)`);
+  return notes.length ? ` ${notes.join('; ')}.` : '';
+}
+
+function onImportMerge() {
+  const incoming = importing?.items;
+  if (!incoming) return;
+  let r = null;
+  update((s) => {
+    r = importMerge(s, incoming);
+    s.items = r.store.items;
+  }).then(() => {
+    if (!r) return;
+    if (editingId !== null) closeForm();
+    closeImport();
+    showIo(`Importação concluída: ${r.added} ${r.added === 1 ? 'mensagem nova' : 'mensagens novas'} e ${r.updated} ${r.updated === 1 ? 'atualizada' : 'atualizadas'}.${importNote(r)}`, 'ok');
+  });
+}
+
+function onImportReplace() {
+  if (!replaceArmed) {
+    replaceArmed = true;
+    $('kw-import-replace').textContent = 'Confirmar: apagar as atuais';
+    replaceTimer = setTimeout(disarmReplace, 5000);
+    return;
+  }
+  disarmReplace();
+  const incoming = importing?.items;
+  if (!incoming) return;
+  let r = null;
+  let oldIds = [];
+  update((s) => {
+    oldIds = s.items.map((i) => i.id);
+    r = importReplace(s, incoming);
+    s.items = r.store.items;
+  }).then(() => {
+    if (!r) return;
+    chrome.runtime.sendMessage({ type: 'kw:stats-edit', op: 'remove', ids: oldIds }).catch(() => {});
+    if (editingId !== null) closeForm();
+    closeImport();
+    showIo(`Mensagens substituídas pelas do arquivo: agora são ${r.added}.${importNote(r)}`, 'ok');
+  });
 }
 
 // ------------------------------------------------------------ status da tela
@@ -398,9 +733,10 @@ function renderScreen(screen) {
 
 async function init() {
   $('kw-version').textContent = `(versão ${chrome.runtime.getManifest().version})`;
-  const local = await chrome.storage.local.get([REPLIES_KEY, 'config']);
-  const { screen } = await chrome.storage.session.get('screen');
+  const local = await chrome.storage.local.get([REPLIES_KEY, 'config', STATS_KEY]);
+  const { screen, openImport } = await chrome.storage.session.get(['screen', 'openImport']);
   store = normalizeRepliesStore(local[REPLIES_KEY]);
+  stats = local[STATS_KEY] || {};
   agentName = String(local.config?.agentName || '').trim();
   if (local[REPLIES_KEY] == null) await chrome.storage.local.set({ [REPLIES_KEY]: store }); // grava os exemplos
   render();
@@ -431,6 +767,21 @@ async function init() {
   });
   $('kw-search').addEventListener('input', render);
   $('kw-try').addEventListener('input', renderTry);
+  setupDrag();
+  $('kw-export').addEventListener('click', onExport);
+  $('kw-import').addEventListener('click', onImportClick);
+  $('kw-import-file').addEventListener('change', onImportFile);
+  $('kw-import-merge').addEventListener('click', onImportMerge);
+  $('kw-import-replace').addEventListener('click', onImportReplace);
+  $('kw-import-cancel').addEventListener('click', closeImport);
+  if (openImport && Date.now() - openImport < 60_000) {
+    // Veio da janelinha do ícone para importar.
+    await chrome.storage.session.remove('openImport');
+    $('kw').open = true;
+    showIo('Clique em “Importar” para escolher o arquivo.', 'ok');
+    $('kw-import').scrollIntoView({ block: 'center' });
+    $('kw-import').focus();
+  }
   document.querySelectorAll('.kw-chip').forEach((chip) => chip.addEventListener('click', () => insertVariable(chip.dataset.var)));
 
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -439,6 +790,10 @@ async function init() {
       render();
     }
     if (area === 'local' && changes.config) agentName = String(changes.config.newValue?.agentName || '').trim();
+    if (area === 'local' && changes[STATS_KEY]) {
+      stats = changes[STATS_KEY].newValue || {};
+      render();
+    }
     if (area === 'session' && changes.screen) renderScreen(changes.screen.newValue);
   });
 }

@@ -25,8 +25,20 @@
   const INSTANCE = Math.random().toString(36).slice(2);
   globalThis.__saudacaoTela = INSTANCE; // uma nova injeção (ex.: extensão atualizada) desliga a anterior
 
-  const { DEFAULT_CONFIG, normalizeConfig, renderTemplate, firstName, usesAgentName, REPLIES_KEY, normalizeRepliesStore, normalizeText, matchReplies } =
-    globalThis.SaudacaoLib;
+  const {
+    DEFAULT_CONFIG,
+    normalizeConfig,
+    renderTemplate,
+    firstName,
+    usesAgentName,
+    REPLIES_KEY,
+    normalizeRepliesStore,
+    normalizeText,
+    matchReplies,
+    rankMatches,
+    blockedReplies,
+    similarText,
+  } = globalThis.SaudacaoLib;
 
   // ------------------------------------------------------------ como reconhecer a tela
   const SCREEN = {
@@ -781,27 +793,36 @@
   //   3. procura palavras-chave (sem diferenciar maiúsculas/acentos, só palavras inteiras);
   //   4. escreve a resposta na caixa de mensagem (o mesmo mecanismo do modo "Escrever para eu enviar") e
   //      você confere e envia. Nada é enviado sozinho.
-  // Nunca apaga o que já está escrito na caixa, nunca passa na frente da saudação e nunca sugere a mesma resposta
-  // duas vezes na mesma conversa.
+  // Nunca apaga o que já está escrito na caixa e nunca passa na frente da saudação. Se mais de uma resposta combinar,
+  // vale a que está mais acima na lista. Cada resposta só conta como usada quando você ENVIA (apagou sem enviar: pode
+  // voltar se o cliente escrever a chave de novo); usada, não volta na mesma conversa, a não ser que ela tenha a opção
+  // "Repetir na mesma conversa".
 
   const KW_IDLE_MS = 1500; // só escreve depois de você ficar esse tempo sem digitar/clicar
   const KW_GREETING_FIRST_MS = 8000; // cliente novo aberto agora: dá esse tempo para a saudação ser escrita primeiro
   const KW_PENDING_MS = 10 * 60_000; // resposta que não pôde ser escrita nesse tempo (caixa ocupada) é descartada
   const KW_MAX_LEAVES = 400; // textos mais próximos da caixa de mensagem que são analisados
+  const KW_GONE_MS = 5000; // sugestão sumiu da caixa sem aparecer na conversa por esse tempo: você apagou
+  const KW_SENT_WAIT_MS = 2 * 60_000; // ainda reconhece o envio se a mensagem demorar até isso para aparecer na conversa
 
   let replies = { enabled: false, items: [] }; // até carregar do armazenamento
-  const kwConvs = new Map(); // conversa -> { seen: Set(textos já vistos), used: Set(ids) | null }
-  const kwPending = new Map(); // conversa -> { replyId, keyword, at }
+  const kwConvs = new Map(); // conversa -> { seen: Set(textos já vistos), used: Map(id -> enviada em) | null, usedStale, snap }
+  const kwPending = new Map(); // conversa -> { replyId, keyword, at, before }
+  const kwAwaiting = new Map(); // conversa -> { replyId, keyword, text, before, goneAt } — escrita, esperando você enviar
   const ownSuggestions = new WeakMap(); // caixa de mensagem -> texto que a extensão escreveu
   let kwStatus = null; // { inbound, outbound, bot } da conversa aberta (aparece no popup)
 
   async function loadReplies() {
     const r = await chrome.storage.local.get(REPLIES_KEY);
     replies = normalizeRepliesStore(r[REPLIES_KEY]);
+    // Mensagens juntadas no painel levam junto o "já enviada nesta conversa": relê do armazenamento.
+    for (const state of kwConvs.values()) state.usedStale = true;
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes[REPLIES_KEY]) loadReplies().catch(() => {});
+    // "Já enviada" mudou por fora (ex.: ao juntar mensagens, ele passa para a que ficou): relê na próxima olhada.
+    if (area === 'local' && Object.keys(changes).some((k) => k.startsWith('k:'))) for (const state of kwConvs.values()) state.usedStale = true;
   });
 
   /** A caixa tem exatamente a resposta que a extensão escreveu e você ainda não mexeu? */
@@ -812,19 +833,37 @@
 
   const usedKey = (conv, replyId) => `k:${conv}:${replyId}`;
 
+  /** Respostas já enviadas nesta conversa: Map(id -> quando foi enviada pela última vez). */
   async function usedReplies(conv, state) {
-    if (!state.used) {
+    if (!state.used || state.usedStale) {
       const keys = replies.items.map((r) => usedKey(conv, r.id));
       const got = keys.length ? await chrome.storage.local.get(keys) : {};
-      state.used = new Set(replies.items.filter((r) => got[usedKey(conv, r.id)]).map((r) => r.id));
+      const used = state.used || new Map();
+      for (const r of replies.items) {
+        const at = Number(got[usedKey(conv, r.id)]) || 0;
+        if (at > (used.get(r.id) || 0)) used.set(r.id, at);
+      }
+      state.used = used;
+      state.usedStale = false;
     }
     return state.used;
   }
 
   async function markReplyUsed(conv, state, replyId) {
-    (await usedReplies(conv, state)).add(replyId);
-    await chrome.storage.local.set({ [usedKey(conv, replyId)]: Date.now() });
+    const at = Date.now();
+    (await usedReplies(conv, state)).set(replyId, at);
+    await chrome.storage.local.set({ [usedKey(conv, replyId)]: at });
   }
+
+  /** Contadores do painel ("sugerida 3× · enviada 2×"): quem grava é o service worker (um de cada vez). */
+  function stat(replyId, event) {
+    chrome.runtime.sendMessage({ type: 'kw:stat', replyId, event }).catch(() => {});
+  }
+
+  /** Quantas mensagens suas na conversa são (quase) esse texto. */
+  const sentLike = (messages, text) => messages.filter((m) => m.dir === 'out' && similarText(m.text, text)).length;
+
+  const clock = (ts) => new Date(ts).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
   function transparent(color) {
     return !color || color === 'transparent' || /rgba\([^)]*,\s*0(\.0+)?\s*\)$/.test(color);
@@ -997,31 +1036,58 @@
     const fresh = turn.filter((m) => !state.seen.has(normalizeText(m.text)));
     const seenTurn = turn.filter((m) => state.seen.has(normalizeText(m.text)));
     for (const m of messages) if (m.dir === 'in') state.seen.add(normalizeText(m.text));
+    // A sugestão que a extensão escreveu foi enviada (apareceu na conversa como mensagem sua) ou apagada?
+    const awaiting = kwAwaiting.get(conv);
+    if (awaiting) {
+      if (sentLike(messages, awaiting.text) > awaiting.before) {
+        kwAwaiting.delete(conv);
+        await markReplyUsed(conv, state, awaiting.replyId);
+        stat(awaiting.replyId, 'sent');
+      } else if (similarText(composerText(composer.el), awaiting.text)) awaiting.goneAt = 0;
+      else if (!awaiting.goneAt) awaiting.goneAt = now;
+      else if (now - awaiting.goneAt > KW_SENT_WAIT_MS) kwAwaiting.delete(conv); // apagada: não conta como usada
+    }
+    const inBox = kwAwaiting.get(conv);
+    const waitingYou = inBox && (!inBox.goneAt || now - inBox.goneAt < KW_GONE_MS) ? inBox : null;
+
     if (!on) return void kwPending.delete(conv); // desligado: só anota, para não responder depois ao que chegou desligado
 
     const queued = kwPending.get(conv);
     if (queued && now - queued.at > KW_PENDING_MS) kwPending.delete(conv); // velha demais: descarta
 
     const used = await usedReplies(conv, state);
+    const blocked = blockedReplies(replies.items, used, now); // já enviadas (e que ainda não podem repetir)
+    if (waitingYou) blocked.add(waitingYou.replyId); // está na caixa esperando você
+    const position = new Map(replies.items.map((r, i) => [r.id, i]));
+    const positionOf = (id) => position.get(id);
     if ((fresh.length || (seenTurn.length && changed.length)) && !kwPending.has(conv)) {
       const onlyChanged = { ...replies, items: changed };
-      const position = new Map(replies.items.map((r, i) => [r.id, i]));
-      const best = [
-        ...fresh.flatMap((m) => matchReplies(m.text, replies, { skipIds: used })),
-        ...seenTurn.flatMap((m) => matchReplies(m.text, onlyChanged, { skipIds: used })),
-      ].sort((x, y) => y.weight - x.weight || position.get(x.reply.id) - position.get(y.reply.id))[0];
-      if (best) kwPending.set(conv, { replyId: best.reply.id, keyword: best.keyword, at: now });
+      const best = rankMatches(
+        [
+          ...fresh.flatMap((m) => matchReplies(m.text, replies, { skipIds: blocked })),
+          ...seenTurn.flatMap((m) => matchReplies(m.text, onlyChanged, { skipIds: blocked })),
+        ],
+        positionOf,
+      )[0];
+      if (best) {
+        kwPending.set(conv, { replyId: best.reply.id, keyword: best.keyword, at: now, before: sentLike(messages, renderReply(best.reply)) });
+      }
     }
 
     const pending = kwPending.get(conv);
     if (!pending) {
+      if (waitingYou) return setNote(`resposta de “${waitingYou.keyword}” na caixa de mensagem, esperando você enviar`);
       if (!turn.length) return setNote('o cliente ainda não escreveu depois da sua última resposta');
-      const hit = turn.flatMap((m) => matchReplies(m.text, replies)).sort((x, y) => y.weight - x.weight || x.order - y.order)[0];
-      return setNote(
-        hit && used.has(hit.reply.id)
-          ? `a resposta de “${hit.keyword}” já foi sugerida nesta conversa`
-          : 'nenhuma palavra-chave ativa nas mensagens do cliente desde a sua última resposta',
-      );
+      const hit = rankMatches(turn.flatMap((m) => matchReplies(m.text, replies)), positionOf)[0];
+      if (hit && blocked.has(hit.reply.id)) {
+        const rep = hit.reply.repeatMin;
+        return setNote(
+          rep == null
+            ? `a resposta de “${hit.keyword}” já foi enviada nesta conversa`
+            : `a resposta de “${hit.keyword}” foi enviada há pouco; pode repetir a partir das ${clock((used.get(hit.reply.id) || 0) + rep * 60_000)}`,
+        );
+      }
+      return setNote('nenhuma palavra-chave ativa nas mensagens do cliente desde a sua última resposta');
     }
     const ready = `resposta de “${pending.keyword}” pronta`;
     if (greetingFirst(now)) return setNote(`${ready}, esperando a saudação deste cliente`);
@@ -1030,20 +1096,33 @@
 
     kwPending.delete(conv);
     const reply = replies.items.find((r) => r.id === pending.replyId && r.enabled !== false);
-    if (!reply || used.has(reply.id)) return; // desativada/apagada nesse meio-tempo
-    await markReplyUsed(conv, state, reply.id); // marca antes: nunca duas vezes na mesma conversa
-
+    if (!reply || blocked.has(reply.id)) return; // desativada/apagada/enviada nesse meio-tempo
     const customer = firstName(entryName());
-    const text = renderTemplate(reply.text, { customerName: customer, agentName: String(config.agentName || '').trim(), date: new Date() });
+    const text = renderReply(reply);
     if (!text) return;
+    if (sentLike(messages, text) > pending.before) {
+      // Enquanto a resposta esperava a caixa ficar vazia, você mesmo mandou esse texto: não escreve de novo.
+      await markReplyUsed(conv, state, reply.id);
+      return setNote(`a resposta de “${pending.keyword}” já foi enviada por você`);
+    }
+    const before = sentLike(messages, text);
     const ok = await insertAndCheck(composer.el, text);
-    if (ok) ownSuggestions.set(composer.el, text);
+    if (ok) {
+      ownSuggestions.set(composer.el, text);
+      kwAwaiting.set(conv, { replyId: reply.id, keyword: pending.keyword, text, before, goneAt: 0 });
+      stat(reply.id, 'suggested');
+    }
     setNote(ok ? `resposta de “${pending.keyword}” escrita na caixa de mensagem` : 'não consegui escrever a resposta na caixa de mensagem');
     log(
       ok
         ? { mode: 'keyword', ok, action: 'sugerida', customer, keyword: pending.keyword, text }
         : { mode: 'keyword', ok, customer, keyword: pending.keyword, error: 'não consegui escrever a resposta na caixa de mensagem' },
     );
+  }
+
+  /** Texto da resposta com {cliente}, {saudacao} e {agente} trocados. */
+  function renderReply(reply) {
+    return renderTemplate(reply.text, { customerName: firstName(entryName()), agentName: String(config.agentName || '').trim(), date: new Date() });
   }
 
   // ------------------------------------------------------------ laço principal

@@ -690,7 +690,9 @@ await step('popup: ativar/desativar', async () => {
 
 await step('popup: testar mensagem mostra a resposta escolhida', async () => {
   await popup.fill('#kw-try', 'Bom dia! Meu Certificado Vencido e esqueci a senha');
-  assert.match(await popup.textContent('#kw-try-result'), /“certificado vencido” → Vou te ajudar/);
+  const out = await popup.textContent('#kw-try-result');
+  assert.match(out, /^Palavra-chave “esqueci a senha” \(nº 1\) → Entendi! Qual é o modelo/, 'a de cima ganha');
+  assert.match(out, /Também combinam: “certificado vencido” \(nº 2\)/);
   await popup.fill('#kw-try', 'nada a ver');
   assert.match(await popup.textContent('#kw-try-result'), /Nenhuma resposta ativa/);
 });
@@ -709,6 +711,245 @@ await step('popup: ligar/desligar o recurso', async () => {
   await until(async () => (await storage.get('replies')).replies.enabled === false, 3000, 'desligado');
   await popup.click('#kw .kw-head .switch');
   await until(async () => (await storage.get('replies')).replies.enabled === true, 3000, 'ligado');
+});
+
+// ------------------------------------------------------------ v1.4: prioridade, repetir, envio, contadores, juntar, exportar/importar
+const MODELO = 'Qual seria modelo do seu certificado? A1(Arquivo .pfx), A3 (Token ou SmartCard) ou BirdId(App no celular)?';
+const OBG = '✨ Por nada! Sempre que precisar, estamos à disposição para te ajudar. 💚😊';
+const order = async () => (await storage.get('replies')).replies.items.map((i) => i.id);
+const stats = async () => (await storage.get('replyStats')).replyStats || {};
+const kwNote = async () => (await worker.evaluate(() => chrome.storage.session.get('screen'))).screen?.kwNote || '';
+const tryText = async (msg) => {
+  await popup.fill('#kw-try', msg);
+  return popup.textContent('#kw-try-result');
+};
+async function openNewClient(conv, name) {
+  await page.evaluate(([c, n]) => window.addClient(n, c, 'Preciso de uma informação'), [conv, name]);
+  await sleep(1500);
+  await page.click(`#ember-${conv.slice(0, 8)} button`);
+  await until(async () => (await editorText(conv)) || null, 10000, `saudação ${name}`);
+  await send(conv);
+}
+const P1 = 'd1d1d1d1-d1d1-4d1d-8d1d-d1d1d1d1d1d1';
+const P2 = 'd2d2d2d2-d2d2-4d2d-8d2d-d2d2d2d2d2d2';
+let statsBefore = {};
+
+await step('prioridade (popup): a de cima ganha; arrastar e as setas mudam a ordem; exceção da chave mais completa', async () => {
+  await storage.set({
+    replies: {
+      enabled: true,
+      items: [
+        { id: 'p-obg', keywords: ['obrigada', 'obrigado', 'obg'], text: OBG, enabled: true },
+        { id: 'p-modelo', keywords: ['esqueci', 'senha', 'instalar'], text: MODELO, enabled: true },
+        { id: 'p-gen', keywords: ['certificado'], text: 'Sobre o certificado…', enabled: true },
+        { id: 'p-venc', keywords: ['certificado vencido'], text: 'Vou te ajudar com isso! Seu certificado é A1 ou A3?', enabled: true },
+      ],
+    },
+  });
+  statsBefore = await stats();
+  await popup.bringToFront();
+  await until(async () => (await popup.$$('.kw-item')).length === 4, 3000, 'lista com 4');
+  assert.deepEqual(await popup.$$eval('.kw-pos', (els) => els.map((e) => e.textContent)), ['1', '2', '3', '4']);
+  let out = await tryText('obrigada Esqucia a senha do meu BIRD');
+  assert.match(out, /^Palavra-chave “obrigada” \(nº 1\) → ✨ Por nada!/);
+  assert.match(out, /Também combinam: “senha” \(nº 2\)\. Vale a que está mais acima na lista\./);
+  // arrastar a mensagem do certificado para cima da do agradecimento (como a pessoa faria: com as duas à vista)
+  await popup.$eval('#kw-list', (l) => { l.scrollTop = 0; });
+  await popup.locator('.kw-item[data-id="p-obg"]').scrollIntoViewIfNeeded();
+  await popup.locator('.kw-item[data-id="p-modelo"] .kw-handle').dragTo(popup.locator('.kw-item[data-id="p-obg"]'), { targetPosition: { x: 40, y: 4 } });
+  await until(async () => (await order())[0] === 'p-modelo', 3000, 'ordem salva depois de arrastar');
+  assert.deepEqual(await order(), ['p-modelo', 'p-obg', 'p-gen', 'p-venc']);
+  out = await tryText('obrigada Esqucia a senha do meu BIRD');
+  assert.match(out, /^Palavra-chave “senha” \(nº 1\) → Qual seria modelo/);
+  // pelo teclado: clicar na alça e usar as setas
+  await popup.focus('.kw-item[data-id="p-venc"] .kw-handle');
+  for (let i = 1; i <= 3; i++) {
+    await popup.keyboard.press('ArrowUp');
+    await until(async () => (await order()).indexOf('p-venc') === 3 - i, 3000, `subiu ${i} com a seta`);
+    await until(async () => popup.evaluate(() => document.activeElement?.closest('.kw-item')?.dataset.id === 'p-venc'), 3000, 'foco na alça');
+  }
+  for (let i = 1; i <= 3; i++) {
+    await popup.keyboard.press('ArrowDown');
+    await until(async () => (await order()).indexOf('p-venc') === i, 3000, `desceu ${i} com a seta`);
+    await until(async () => popup.evaluate(() => document.activeElement?.closest('.kw-item')?.dataset.id === 'p-venc'), 3000, 'foco na alça');
+  }
+  // exceção: “certificado” está dentro de “certificado vencido” → a mais completa ganha mesmo estando abaixo
+  out = await tryText('meu certificado vencido');
+  assert.match(out, /^Palavra-chave “certificado vencido” \(nº 4\) → Vou te ajudar/);
+  assert.match(out, /“certificado” \(nº 3\) perde para “certificado vencido”, que é mais completa\./);
+  // com a pesquisa preenchida não dá para mover (a lista está filtrada)
+  await popup.fill('#kw-search', 'obrigada');
+  assert.equal(await popup.getAttribute('.kw-item[data-id="p-obg"] .kw-handle', 'aria-disabled'), 'true');
+  assert.equal(await popup.textContent('.kw-item[data-id="p-obg"] .kw-pos'), '2', 'mostra a posição real na lista');
+  await popup.fill('#kw-search', '');
+  await popup.fill('#kw-try', '');
+});
+
+await step('prioridade (tela): a mesma mensagem do cliente sugere a mensagem que está mais acima', async () => {
+  await page.bringToFront();
+  await openNewClient(P1, 'Paula Reis');
+  await customerSays(P1, 'obrigada Esqucia a senha do meu BIRD');
+  assert.equal(await until(async () => (await editorText(P1)) || null, 8000, 'resposta P1'), MODELO, 'certificado acima do agradecimento');
+  await send(P1);
+  // agora o agradecimento vai para o topo (pelo painel, com a seta)
+  await popup.bringToFront();
+  await popup.focus('.kw-item[data-id="p-obg"] .kw-handle');
+  await popup.keyboard.press('ArrowUp');
+  await until(async () => (await order())[0] === 'p-obg', 3000, 'agradecimento no topo');
+  await page.bringToFront();
+  await openNewClient(P2, 'Rui Souza');
+  await customerSays(P2, 'obrigada Esqucia a senha do meu BIRD');
+  assert.equal(await until(async () => (await editorText(P2)) || null, 8000, 'resposta P2'), OBG, 'agradecimento acima do certificado');
+  await send(P2);
+});
+
+await step('envio: enviada não volta na conversa; apagada sem enviar pode voltar; contadores', async () => {
+  // logo depois de enviar em P2, troca de conversa na mesma hora (o envio de P2 é conferido quando ela voltar)
+  await page.click(`#ember-${P1.slice(0, 8)} button`);
+  await sleep(1500);
+  await customerSays(P1, 'agora quero instalar de novo');
+  assert.equal(await quiet(P1, 3500), '', 'a do certificado já foi enviada nesta conversa');
+  await until(async () => /já foi enviada nesta conversa/.test(await kwNote()), 5000, 'aviso "já foi enviada"');
+  await customerSays(P1, 'obrigado!');
+  assert.equal(await until(async () => (await editorText(P1)) || null, 8000, 'agradecimento sugerido'), OBG);
+  await until(async () => /esperando você enviar/.test(await kwNote()), 5000, 'aviso "esperando você enviar"');
+  await gadget(P1).evaluate(() => {
+    document.querySelector('.ProseMirror').textContent = ''; // você apagou a sugestão
+  });
+  await sleep(6500);
+  await customerSays(P1, 'obrigada mesmo');
+  assert.equal(await until(async () => (await editorText(P1)) || null, 8000, 'agradecimento de novo (não tinha sido enviado)'), OBG);
+  await send(P1);
+  await customerSays(P1, 'obg');
+  assert.equal(await quiet(P1, 3500), '', 'enviado: não volta (sem a opção repetir)');
+  // de volta a P2: o envio feito antes de trocar de conversa é reconhecido e a resposta não volta
+  await page.click(`#ember-${P2.slice(0, 8)} button`);
+  await sleep(1500);
+  await customerSays(P2, 'obrigada de novo');
+  assert.equal(await quiet(P2, 3500), '', 'P2: já enviada antes de trocar de conversa');
+  await until(async () => /já foi enviada nesta conversa/.test(await kwNote()), 5000, 'P2: aviso "já foi enviada"');
+  const s = await until(async () => {
+    const st = await stats();
+    return (st['p-obg']?.sent || 0) - (statsBefore['p-obg']?.sent || 0) === 2 ? st : null;
+  }, 3000, 'P2 contada como enviada');
+  const delta = (id, k) => (s[id]?.[k] || 0) - (statsBefore[id]?.[k] || 0);
+  assert.deepEqual([delta('p-modelo', 'suggested'), delta('p-modelo', 'sent')], [1, 1]);
+  assert.deepEqual([delta('p-obg', 'suggested'), delta('p-obg', 'sent')], [3, 2], 'P2: 1 e 1 · P1: sugerida 2, enviada 1');
+  await page.click(`#ember-${P1.slice(0, 8)} button`);
+  await sleep(1500);
+  await popup.bringToFront();
+  await until(async () => /^Sugerida \d+× · enviada \d+×$/.test(await popup.textContent('.kw-item[data-id="p-obg"] .kw-meta')), 3000, 'contador no painel');
+  assert.equal(await popup.textContent('.kw-item[data-id="p-gen"] .kw-meta'), 'Ainda não foi sugerida');
+});
+
+await step('repetir na mesma conversa: opção da mensagem', async () => {
+  await popup.locator('.kw-item[data-id="p-obg"] .kw-edit').click();
+  assert.equal(await popup.inputValue('#kw-repeat'), '', 'padrão: só uma vez por conversa');
+  await popup.selectOption('#kw-repeat', '0');
+  await popup.click('#kw-save');
+  await until(async () => (await storage.get('replies')).replies.items.find((i) => i.id === 'p-obg').repeatMin === 0, 3000, 'repetir salvo');
+  assert.match(await popup.textContent('.kw-item[data-id="p-obg"] .kw-meta'), /repete quando o cliente escrever de novo$/);
+  await page.bringToFront();
+  await customerSays(P1, 'obrigado de novo, de verdade');
+  assert.equal(await until(async () => (await editorText(P1)) || null, 8000, 'agradecimento repetido'), OBG);
+  await send(P1);
+  // de volta ao padrão
+  await popup.bringToFront();
+  await popup.locator('.kw-item[data-id="p-obg"] .kw-edit').click();
+  assert.equal(await popup.inputValue('#kw-repeat'), '0');
+  await popup.selectOption('#kw-repeat', '');
+  await popup.click('#kw-save');
+  await until(async () => (await storage.get('replies')).replies.items.find((i) => i.id === 'p-obg').repeatMin === null, 3000, 'repetir desligado');
+});
+
+await step('juntar mensagens com o mesmo texto (aviso + botão), somando contadores e o “já enviada”', async () => {
+  const items = [['esqueci', MODELO], ['certificado', MODELO], ['instalar', MODELO], ['obg', OBG], ['obrigado', OBG], ['obrigada', OBG]].map(([k, t], i) => ({
+    id: `m${i}`,
+    keywords: [k],
+    text: t,
+    enabled: true,
+  }));
+  const at = Date.now();
+  // a do certificado (m1) já tinha sido enviada na conversa P1 (que está aberta na tela) e numa outra conversa
+  await storage.set({ replies: { enabled: true, items }, replyStats: { m0: { suggested: 1, sent: 1 }, m1: { suggested: 2, sent: 1 } }, 'k:conv-x:m1': at, [`k:${P1}:m1`]: at });
+  await until(async () => (await popup.$$('.kw-dup')).length === 2, 3000, 'dois avisos');
+  assert.match(await popup.textContent('.kw-dup'), /3 mensagens têm o mesmo texto \(“Qual seria modelo.*nas posições 1, 2, 3\. Juntas, viram uma só na posição 1, com as chaves: esqueci, certificado, instalar\./);
+  await popup.click('.kw-dup .kw-merge');
+  await until(async () => (await storage.get('replies')).replies.items.length === 4, 3000, 'juntou o primeiro grupo');
+  let r = (await storage.get('replies')).replies.items;
+  assert.deepEqual(r.map((i) => [i.id, i.keywords]), [['m0', ['esqueci', 'certificado', 'instalar']], ['m3', ['obg']], ['m4', ['obrigado']], ['m5', ['obrigada']]]);
+  assert.match(await popup.textContent('#kw-io-msg'), /3 mensagens viraram uma só, com 3 chaves/);
+  await until(async () => (await popup.$$('.kw-dup')).length === 1, 3000, 'sobrou um aviso');
+  await popup.click('.kw-dup .kw-merge');
+  await until(async () => (await storage.get('replies')).replies.items.length === 2, 3000, 'juntou o segundo grupo');
+  r = (await storage.get('replies')).replies.items;
+  assert.deepEqual(r.map((i) => [i.id, i.keywords]), [['m0', ['esqueci', 'certificado', 'instalar']], ['m3', ['obg', 'obrigado', 'obrigada']]]);
+  assert.equal(await popup.isHidden('#kw-dups'), true, 'sem mais avisos');
+  const s = await until(async () => {
+    const st = await stats();
+    return st.m0?.suggested === 3 ? st : null;
+  }, 3000, 'contadores somados');
+  assert.deepEqual([s.m0.suggested, s.m0.sent, 'm1' in s], [3, 2, false]);
+  const k = await until(async () => {
+    const got = await storage.get(['k:conv-x:m0', 'k:conv-x:m1']);
+    return got['k:conv-x:m0'] ? got : null;
+  }, 3000, '“já enviada” passou para a mensagem que ficou');
+  assert.equal(k['k:conv-x:m0'], at);
+  assert.equal('k:conv-x:m1' in k, false);
+  assert.equal((await storage.get(`k:${P1}:m0`))[`k:${P1}:m0`], at);
+  // na tela: depois de juntar, a mensagem que ficou também conta como já enviada em P1 e não volta
+  await page.bringToFront();
+  await customerSays(P1, 'esqueci a senha de novo');
+  assert.equal(await quiet(P1, 3500), '', 'já enviada (veio da mensagem juntada)');
+  await until(async () => /a resposta de “esqueci” já foi enviada nesta conversa/.test(await kwNote()), 5000, 'aviso "já foi enviada" depois de juntar');
+  await gadget(P1).evaluate(() => window.agentSays('Certo, vou verificar.'));
+  await popup.bringToFront();
+});
+
+await step('exportar e importar (juntar e substituir) as mensagens', async () => {
+  const [download] = await Promise.all([popup.waitForEvent('download'), popup.click('#kw-export')]);
+  assert.match(download.suggestedFilename(), /^respostas-genesys-\d{12}\.json$/);
+  const filePath = await download.path();
+  const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  assert.equal(data.formato, 'saudacao-genesys-respostas');
+  assert.deepEqual(data.mensagens, [
+    { texto: MODELO, chaves: ['esqueci', 'certificado', 'instalar'], ativa: true, repetirAposMinutos: null },
+    { texto: OBG, chaves: ['obg', 'obrigado', 'obrigada'], ativa: true, repetirAposMinutos: null },
+  ]);
+  assert.match(await popup.textContent('#kw-io-msg'), /2 mensagens salvas na pasta Downloads/);
+  const chooseFile = async (file) => {
+    const [chooser] = await Promise.all([popup.waitForEvent('filechooser'), popup.click('#kw-import')]);
+    await chooser.setFiles(file);
+  };
+  // apaga a do agradecimento e importa o arquivo (juntar): ela volta no fim; a do certificado não duplica
+  let r = (await storage.get('replies')).replies;
+  await storage.set({ replies: { ...r, items: [r.items[0], { id: 'extra', keywords: ['extra'], text: 'Extra', enabled: true }] } });
+  await chooseFile(filePath);
+  await until(async () => popup.isVisible('#kw-import-ask'), 3000, 'pergunta como importar');
+  assert.match(await popup.textContent('#kw-import-info'), /: 2 mensagens, 6 chaves\./);
+  await popup.click('#kw-import-merge');
+  await until(async () => (await storage.get('replies')).replies.items.length === 3, 3000, 'importou (juntar)');
+  r = (await storage.get('replies')).replies;
+  assert.deepEqual(r.items.map((i) => i.text), [MODELO, 'Extra', OBG]);
+  assert.match(await popup.textContent('#kw-io-msg'), /Importação concluída: 1 mensagem nova e 0 atualizadas\./);
+  // substituir pede confirmação e deixa só as do arquivo
+  await chooseFile(filePath);
+  await until(async () => popup.isVisible('#kw-import-ask'), 3000, 'pergunta de novo');
+  await popup.click('#kw-import-replace');
+  assert.equal(await popup.textContent('#kw-import-replace'), 'Confirmar: apagar as atuais');
+  assert.equal((await storage.get('replies')).replies.items.length, 3, 'ainda não substituiu');
+  await popup.click('#kw-import-replace');
+  await until(async () => !(await storage.get('replies')).replies.items.some((i) => i.text === 'Extra'), 3000, 'substituiu');
+  r = (await storage.get('replies')).replies;
+  assert.deepEqual(r.items.map((i) => [i.text, i.keywords]), [[MODELO, ['esqueci', 'certificado', 'instalar']], [OBG, ['obg', 'obrigado', 'obrigada']]]);
+  assert.match(await popup.textContent('#kw-io-msg'), /substituídas pelas do arquivo: agora são 2/);
+  await until(async () => !('m0' in (await stats())), 3000, 'contadores das antigas apagados');
+  // arquivo inválido: explica e não muda nada
+  const bad = path.join(path.dirname(filePath), 'invalido.json');
+  fs.writeFileSync(bad, '{isso não é json');
+  await chooseFile(bad);
+  await until(async () => /Não deu para importar: o arquivo não é um JSON válido/.test(await popup.textContent('#kw-io-msg')), 3000, 'erro do arquivo');
+  assert.equal((await storage.get('replies')).replies.items.length, 2);
 });
 
 function unzip(buf) {
@@ -742,7 +983,7 @@ await step('diagnóstico: captura gera .zip com resumo, estrutura e mapa, sem te
   assert.match(text, /----- Estado da extensão/);
   assert.match(text, /Respostas por palavra-chave: ligadas/);
   assert.match(text, /Conversa aberta: \d+ do cliente · \d+ suas · \d+ do robô · agora: /);
-  assert.match(text, /Extensão 1\.3/);
+  assert.match(text, /Extensão 1\.4/);
   assert.match(text, /momento: Conversa aberta – João/);
   assert.match(text, /send-message-button.* @\d+,\d+ \d+x\d+/, 'posição e tamanho dos elementos');
   assert.match(resumo, /Janela: 1100x700 px/);
@@ -756,7 +997,7 @@ await step('diagnóstico: captura gera .zip com resumo, estrutura e mapa, sem te
   assert.equal(png.toString('latin1', 1, 4), 'PNG');
   assert.equal(png.readUInt32BE(16), 2200, 'mapa em resolução dobrada');
   assert.match(await popup.textContent('#capture-msg'), /Salvo em Downloads/);
-  assert.match(await popup.textContent('#kw-version'), /1\.3/);
+  assert.match(await popup.textContent('#kw-version'), /1\.4/);
 });
 
 await step('diagnóstico: print real é opcional; sem a aba na frente a captura sai assim mesmo e explica', async () => {
@@ -807,7 +1048,7 @@ await step('migração: configuração antiga do modo API vira “Escrever para 
   w = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
   const after = await until(async () => {
     const r = await w.evaluate(() => chrome.storage.local.get(['config', 'replies', 'signedOut']));
-    return r.config.mode !== 'api' ? r : null;
+    return r.config.mode !== 'api' && !('signedOut' in r) ? r : null;
   }, 5000, 'config migrada');
   assert.deepEqual(after.config, { ...before.config, mode: 'write' });
   assert.equal('signedOut' in after, false);

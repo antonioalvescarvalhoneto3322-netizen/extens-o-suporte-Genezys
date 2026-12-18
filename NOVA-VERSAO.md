@@ -1,3 +1,92 @@
+# Versão 1.4 — Prioridade pela ordem, “já enviada” só ao enviar, repetir, juntar, exportar/importar e contadores (branch `co-main`)
+
+## O que mudou
+
+### 1. Juntar mensagens com o mesmo texto
+- Quando 2 ou mais mensagens têm o mesmo texto (espaços a mais não contam) e as mesmas opções (ativa e “Repetir”),
+  aparece um aviso acima da lista, por exemplo: “3 mensagens têm o mesmo texto (“Qual seria modelo…”), nas posições
+  1, 2, 3. Juntas, viram uma só na posição 1, com as chaves: esqueci, certificado, instalar.” e o botão
+  **Juntar em uma**.
+- Fica a que está mais acima, com todas as chaves (sem repetir; até 30). Os contadores são somados e o “já enviada”
+  de cada conversa passa para a mensagem que ficou.
+- Nada é juntado sozinho: só quando você clica.
+
+### 2. Repetir a mesma mensagem na conversa (opção de cada mensagem)
+- Campo **Repetir na mesma conversa** no formulário:
+  - **Não — só uma vez por conversa** (padrão; é como funcionava antes);
+  - **Sim — sempre que o cliente escrever a chave de novo**;
+  - **Sim — de novo só depois de 10 minutos / 30 minutos / 1 hora** (contados a partir do envio).
+- Mesmo com “Sim”, a resposta só volta numa **mensagem nova** do cliente com a chave, e continua só escrita na caixa,
+  esperando você enviar.
+- Enquanto ainda não pode repetir, o status da tela avisa: “a resposta de “obg” foi enviada há pouco; pode repetir a
+  partir das 14:35”. A lista mostra a opção de cada mensagem (“· repete depois de 30 minutos”).
+
+### 3. Sugestão apagada não conta como usada
+- Antes a resposta era marcada como usada ao ser **escrita** na caixa. Agora só quando você **envia** (o texto aparece
+  na conversa como mensagem sua; vale também se você mudou um pouco o texto antes de enviar).
+- Se você apagar a sugestão (por mais de 5 segundos fora da caixa), ela fica livre de novo e volta na próxima
+  mensagem do cliente que tiver a chave.
+- Enquanto a sugestão está na caixa, nenhuma outra é escrita por cima (status: “resposta de “…” na caixa de mensagem,
+  esperando você enviar”).
+- Se você mesmo digitar e enviar esse texto enquanto a resposta esperava a vez, ela não é escrita de novo.
+
+### 4. Exportar / importar as mensagens
+- Abaixo da lista: **Cópia de segurança: Exportar · Importar**.
+- **Exportar** salva `respostas-genesys-AAAAMMDDhhmm.json` na pasta Downloads, com texto, chaves, ativa e “Repetir”
+  de cada mensagem, na ordem da lista. Não leva contadores nem nada das conversas.
+- **Importar**: escolha o arquivo; aparece um resumo (quantas mensagens e chaves) e duas opções:
+  - **Juntar com as atuais**: mensagem com o mesmo texto ganha só as chaves que faltam; texto novo entra no fim da
+    lista; chave que já dispara outra mensagem é pulada (o aviso diz quantas).
+  - **Substituir todas**: pede uma segunda confirmação (“Confirmar: apagar as atuais”); ficam exatamente as mensagens
+    do arquivo, na ordem dele.
+  - Arquivo errado: “Não deu para importar: …” e nada muda.
+- Pela janelinha do ícone da extensão, “Importar” abre a página de opções numa aba (a janelinha fecharia ao escolher
+  o arquivo); lá é só clicar em “Importar” de novo.
+
+### 5. Prioridade pela ordem da lista (arrastar)
+- Cada mensagem mostra o seu número (1, 2, 3…) e a alça **⠿**. Para mudar a ordem, arraste pela alça, ou clique nela
+  e use as setas **↑ ↓** do teclado.
+- **Regra nova**: se mais de uma mensagem combinar com o que o cliente escreveu, vale a de **número menor** (a de cima).
+- **Exceção**: uma chave que está dentro de outra mais completa que também combinou perde para a mais completa, mesmo
+  estando acima. Ex.: em “meu certificado vencido”, “certificado vencido” ganha de “certificado”.
+- Antes valia “a chave mais longa ganha”. Os cadastros mantêm a ordem que já tinham; mensagens novas entram no fim da
+  lista (menor prioridade) — arraste se ela precisar ganhar das outras.
+- Com a pesquisa preenchida não dá para mover (a lista está filtrada); o número mostrado é sempre a posição real.
+- **Testar uma mensagem** mostra o número da que ganhou, as outras que também combinam e qual perdeu para uma chave
+  mais completa.
+
+### 6. Contador de uso de cada mensagem
+- Em cada mensagem da lista: “Sugerida 3× · enviada 2×” (ou “Ainda não foi sugerida”).
+- Sugerida = escrita na caixa pela extensão; enviada = apareceu na conversa como mensagem sua.
+- Os contadores ficam neste navegador; excluir uma mensagem apaga o contador dela.
+
+### O que continua igual
+- Saudação, modos “Escrever para eu enviar” e “Enviar sozinho”, cadastro de chaves, captura, histórico e ON/OFF.
+- As respostas por palavra-chave continuam **só escritas** na caixa, em qualquer modo: quem envia é você.
+- Uma sugestão por vez, depois da saudação, sem escrever por cima do que você está digitando.
+
+## Testes (v1.4)
+- Unitários (`node --test tests/*.test.mjs`): 28/28 — inclui a regra da ordem com o exemplo “obrigada Esqucia a senha
+  do meu BIRD”, a exceção da chave mais completa, repetir, texto parecido (enviada), juntar, exportar e importar.
+- Ponta a ponta (`node tests/e2e.mjs`, extensão real no Chromium + tela simulada do Genesys): 54/54 — além de toda a
+  regressão anterior: arrastar e setas mudam a ordem e a sugestão na tela; enviada não volta (também quando você troca
+  de conversa logo depois de enviar); apagada sem enviar volta na próxima mensagem; contadores; repetir; juntar
+  somando contadores e levando o “já enviada” (conferido na tela); exportar, importar juntando, substituindo e
+  arquivo inválido.
+
+## Limitações (v1.4)
+- “Enviada” é reconhecida comparando o texto: se você mudar muito a sugestão antes de enviar (ficar com menos de 70% das
+  palavras dela), conta como não enviada e pode ser sugerida de novo na próxima mensagem do cliente com a chave.
+- Se você enviar e trocar de conversa no mesmo segundo, o envio é conferido quando você voltar a essa conversa (antes de
+  qualquer nova sugestão nela). Se a página do Genesys for recarregada antes disso, esse envio não entra no contador e
+  a resposta pode ser sugerida de novo nessa conversa se o cliente repetir a chave (ela só é escrita na caixa; você
+  pode apagar).
+- Contadores e “já enviada” ficam só neste navegador e não vão no arquivo exportado; o “já enviada” continua sendo
+  guardado por 3 dias.
+- Em uma lista longa, para levar uma mensagem a uma posição que não está à vista, use as setas ↑ ↓ na alça.
+
+---
+
 # Versão 1.3 — Cadastro de chaves, remoção do modo API e captura de tela melhor (branch `co-main`)
 
 ## O que mudou
